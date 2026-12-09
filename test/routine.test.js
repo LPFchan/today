@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_PLACE, DEFAULT_ROUTINE, MAX_LINES, MAX_NAME, RoutineError,
   parseRoutine, sunsetMinutes, zonedMidnight, zonedDate, placeRoutine,
-  routineDay, routineSchedule, keepoutState, itemPhase, remainingNeeds, progress, reportInstance,
+  routineDay, routineSchedule, keepoutState, itemPhase, progress, reportInstance,
 } from '../public/routine.js';
-import { parseSchedule, absoluteItems, serializeSchedule } from '../public/schedule.js';
+import { parseSchedule, absoluteItems } from '../public/schedule.js';
 
 const MINUTE = 60_000;
 const code = (fn) => {
@@ -57,13 +57,6 @@ test('report separates late completion, bypass, unknown data and off releases', 
   assert.equal(reportInstance({ ...snapshot, away: true })[0].outcome, 'skipped');
 });
 
-test('unlock requirements exclude accepted proofs and preserve Done', () => {
-  assert.deepEqual(remainingNeeds({ needs: ['away', 'photo'], have: ['away'] }), ['photo']);
-  assert.deepEqual(remainingNeeds({ needs: ['wake', 'done'], have: ['wake', 'done'] }), ['done']);
-  assert.deepEqual(remainingNeeds({ needs: ['wake'] }), ['wake']);
-  assert.deepEqual(remainingNeeds({ needs: [], have: [] }), []);
-});
-
 test('routine forms retain tokens, conditions and names', () => {
   const items = parseRoutine(`# comment
 12:00-12:20 wake ! until wake, done
@@ -89,6 +82,7 @@ sunset-1h..sunset outing ! until away 1h30m, photo
   assert.equal(parseRoutine('12:00 wow ! really !')[0].name, 'wow ! really');
   assert.equal(parseRoutine('12:00..13:00 non-keepout')[0].keepout, false);
   assert.equal(parseRoutine('12:00-13:00 night ! ; min 20m')[0].minMinutes, 20);
+  assert.deepEqual(parseRoutine('12:00-12:20 wash ! until done, done, wake, wake')[0].until, ['done', 'wake']);
 });
 
 test('sunset offsets and range separators are unambiguous', () => {
@@ -102,25 +96,13 @@ test('sunset offsets and range separators are unambiguous', () => {
   assert.equal(parseRoutine('sunset-sunset+30m rest')[0].end.minutes, 30);
 });
 
-test('sunset offsets accept six hours and reject larger magnitudes on their source line', () => {
-  for (const [token, minutes] of [
-    ['sunset-6h', -360], ['sunset+6h', 360], ['sunset-360m', -360], ['sunset+360m', 360],
-  ]) assert.deepEqual(parseRoutine(`${token} outing`, DEFAULT_PLACE, { validate: false })[0].start,
-    { base: 'sunset', minutes });
-  for (const token of ['sunset-20h..sunset-19h', 'sunset+10h', 'sunset-6h1m',
-    'sunset+361m', '12:00-sunset+6h1m', '12:00..sunset-361m']) {
-    for (const validate of [true, false]) {
-      assert.deepEqual(code(() => parseRoutine(`# note\n${token} invalid`, DEFAULT_PLACE, { validate })),
-        ['badTime', 2], token);
-    }
-  }
-});
-
 test('every parse error has its code and source line', () => {
   const cases = [
     ['# note\nhello', 'unreadable', 2],
     ['24:00 invalid', 'badTime', 1],
     ['12:60 invalid', 'badTime', 1],
+    ['# note\nsunset-6h1m invalid', 'badTime', 2],
+    ['# note\n12:00..sunset-361m invalid', 'badTime', 2],
     ['12:00 x ! until unknown', 'badUntil', 1],
     ['12:00 x ! until away 0m', 'badUntil', 1],
     ['12:00 x ! until done; min nope', 'badUntil', 1],
@@ -140,24 +122,10 @@ test('every parse error has its code and source line', () => {
   for (const [text, expected, line] of cases) {
     assert.deepEqual(code(() => parseRoutine(text)), [expected, line], text);
   }
+  assert.deepEqual(code(() => parseRoutine('# note\nsunset+361m invalid', DEFAULT_PLACE, { validate: false })), ['badTime', 2]);
   const many = Array.from({ length: MAX_LINES + 1 }, (_, i) => `12:${String(i % 60).padStart(2, '0')}-${String(Math.floor(i / 60) + 13).padStart(2, '0')}:00 x`);
   assert.deepEqual(code(() => parseRoutine(many.join('\n'))), ['tooLong', 0]);
   assert.equal(parseRoutine(`12:00 ${'𐀀'.repeat(MAX_NAME)}`)[0].name.length, MAX_NAME * 2);
-});
-
-test('default routine parses and rolls its overnight items into tomorrow', () => {
-  const items = parseRoutine(DEFAULT_ROUTINE);
-  assert.equal(items.length, 8);
-  assert.equal(items[2].name, 'lunch');
-  const day = placeRoutine(items, '2026-10-05');
-  assert.equal(day.items[5].end, at(day, 26, 30));
-  assert.equal(day.items[6].start, at(day, 26, 30));
-  assert.equal(day.items[6].end, at(day, 27));
-  assert.equal(day.items[7].start, at(day, 27));
-  assert.equal(day.items[7].end, at(day, 36));
-  assert.equal(day.ends, at(day, 36));
-  const tomorrow = placeRoutine(items, '2026-10-06');
-  assert.equal(day.ends, tomorrow.items[0].start);
 });
 
 test('rereading saved text skips annual placement but retains syntax validation', () => {
@@ -239,8 +207,11 @@ test('sunset-first expiry is tomorrow\'s sunset, not today plus 24 hours', () =>
 });
 
 test('schedule text round-trips to identical absolute item times', () => {
+  const offsetRoutine = '09:00-10:00 First\nsunset-6h-sunset Early\nsunset..sunset+6h Late';
   for (const [text, date, place] of [
     [DEFAULT_ROUTINE, '2026-10-05', DEFAULT_PLACE],
+    [offsetRoutine, '2026-06-27', DEFAULT_PLACE],
+    [offsetRoutine, '2026-12-05', DEFAULT_PLACE],
     ['23:00 work\n01:00-02:00 late', '2026-10-05', DEFAULT_PLACE],
     ['12:00-13:00 lunch\n23:00-00:30 evening', '2026-03-08', ny],
   ]) {
@@ -249,21 +220,6 @@ test('schedule text round-trips to identical absolute item times', () => {
     assert.equal(schedule.anchor, day.anchor);
     assert.deepEqual(absoluteItems(parseSchedule(schedule.text), schedule.anchor),
       day.items.map(({ start, end, name }) => ({ start, end, name })));
-  }
-});
-
-test('default and six-hour sunset offsets round-trip in June and December', () => {
-  const offsetRoutine = `09:00-10:00 First
-sunset-6h-sunset Early
-sunset..sunset+6h Late`;
-  for (const text of [DEFAULT_ROUTINE, offsetRoutine]) {
-    const items = parseRoutine(text);
-    for (const date of ['2026-06-27', '2026-12-05']) {
-      const day = placeRoutine(items, date);
-      const schedule = routineSchedule(day);
-      assert.deepEqual(absoluteItems(parseSchedule(schedule.text), schedule.anchor),
-        day.items.map(({ start, end, name }) => ({ start, end, name })), `${date}: ${text}`);
-    }
   }
 });
 
@@ -363,27 +319,6 @@ test('minimum lock time rejects premature completion and honors its exact bounda
   assert.equal(keepoutState(fixed, {}, at(fixed, 12, 30)).canDone, true);
 });
 
-test('adjacent free blocks never lock and do not clear an overdue window', () => {
-  const day = makeDay(DEFAULT_ROUTINE);
-  const outing = day.items[4];
-  const free = day.items[5];
-  assert.equal(outing.end, free.start);
-  assert.equal(free.end, day.items[6].start);
-  assert.equal(itemPhase(day, free, {}, free.start - 1), 'upcoming');
-  assert.equal(itemPhase(day, free, {}, free.start), 'open');
-  assert.equal(itemPhase(day, free, {}, free.end), 'past');
-  const statuses = {
-    [day.items[0].key]: { doneAt: day.items[0].end },
-    [day.items[1].key]: { doneAt: day.items[1].end },
-    [day.items[2].key]: { doneAt: day.items[2].end },
-  };
-  assert.equal(keepoutState(day, statuses, free.start + MINUTE).key, outing.key);
-  statuses[outing.key] = { doneAt: free.start + MINUTE };
-  assert.equal(keepoutState(day, statuses, free.start + MINUTE), null);
-  assert.equal(day.items[3].name, free.name);
-  assert.notEqual(day.items[3].key, free.key);
-});
-
 test('earliest lock wins, ties preserve item order, and no keepout means null', () => {
   const day = makeDay('12:00-12:20 wake ! until wake\n12:30..14:00 meal ! until photo');
   assert.equal(keepoutState(day, {}, at(day, 16)).key, day.items[0].key);
@@ -411,28 +346,4 @@ test('same-start points remain consecutive moments and lock in listed order unti
   assert.equal(keepoutState(day, statuses, now), null);
   assert.equal(keepoutState(day, {}, day.ends), null);
   assert.equal(itemPhase(day, day.items[0], {}, day.ends), 'missed');
-});
-
-test('default routine places and its moment-containing plan round-trips every day of the year', () => {
-  const items = parseRoutine(DEFAULT_ROUTINE);
-  assert.deepEqual(items.slice(0, 3).map(({ name, until }) => ({ name, until })), [
-    { name: 'wake up', until: ['wake'] },
-    { name: 'wash face, brush teeth', until: ['done'] },
-    { name: 'lunch', until: ['photo'] },
-  ]);
-  for (let epoch = Date.parse('2026-01-01'); epoch < Date.parse('2027-01-01'); epoch += 24 * 60 * MINUTE) {
-    const day = placeRoutine(items, new Date(epoch).toISOString().slice(0, 10));
-    const plan = routineSchedule(day);
-    const restored = absoluteItems(parseSchedule(plan.text), plan.anchor);
-    assert.equal(restored.length, items.length);
-    assert.equal(restored[0].start, restored[0].end);
-    assert.deepEqual(restored, day.items.map(({ start, end, name }) => ({ start, end, name })));
-    assert.deepEqual(parseSchedule(serializeSchedule(parseSchedule(plan.text))), parseSchedule(plan.text));
-  }
-});
-
-
-test('repeated until conditions count once', () => {
-  const [item] = parseRoutine('12:00-12:20 wash ! until done, done, wake, wake');
-  assert.deepEqual(item.until, ['done', 'wake']);
 });

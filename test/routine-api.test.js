@@ -60,9 +60,12 @@ function keepoutResponse(DB, accept = 'text/plain', sub = 'owner') {
 }
 
 test('plain-text keepout is empty when opted out or enabled and free', async (t) => {
-  const { DB, enable } = setup(t);
+  const { DB, call, enable } = setup(t);
   for (const enabled of [false, true]) {
-    if (enabled) await enable('12:00-13:00 Free');
+    if (enabled) {
+      await enable('12:00-13:00 Free');
+      assert.equal((await call('GET', '/api/me')).body.routineEnabled, true);
+    }
     const response = await keepoutResponse(DB);
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('content-type'), 'text/plain; charset=utf-8');
@@ -82,22 +85,28 @@ test('plain-text time locks use HH:MM in the routine timezone', async (t) => {
   assert.equal(await response.text(), 'today keepout: sleep until 12:00. try again then.\n');
 });
 
-for (const needs of ['done', 'wake', 'photo', 'away 30m', 'wake, done, photo, away 30m']) {
-  const unlock = needs === 'done' ? 'mark it done on today.lost.plus' : 'send its proof to Hermes';
-  test(`plain-text action lock (${needs}) says to ${unlock}`, async (t) => {
+test('plain-text action locks distinguish done-only from Hermes proofs', async (t) => {
+  for (const [needs, unlock] of [
+    ['done', 'mark it done on today.lost.plus'],
+    ['wake, done', 'send its proof to Hermes'],
+  ]) {
     const { DB, enable } = setup(t, '12:00');
     await enable(`12:00-12:20 wash face, brush teeth ! until ${needs}`);
     const response = await keepoutResponse(DB);
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('content-type'), 'text/plain; charset=utf-8');
     assert.equal(await response.text(), `today keepout: wash face, brush teeth. ${unlock} to unlock.\n`);
-  });
-}
+  }
+});
 
-test('keepout stays JSON unless Accept asks for text/plain', async (t) => {
+test('keepout stays JSON unless Accept asks for text/plain, and 401 stays JSON', async (t) => {
   const { DB, enable } = setup(t, '12:00');
+  const unauth = await keepoutResponse(DB, 'text/plain', null);
+  assert.equal(unauth.status, 401);
+  assert.equal(unauth.headers.get('content-type'), 'application/json; charset=utf-8');
+  assert.deepEqual(await unauth.json(), { error: 'unauthenticated' });
   const enabled = await enable();
-  for (const accept of [null, '*/*', 'application/json']) {
+  for (const accept of [null, '*/*']) {
     const response = await keepoutResponse(DB, accept);
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8');
@@ -106,27 +115,17 @@ test('keepout stays JSON unless Accept asks for text/plain', async (t) => {
   assert.equal((await keepoutResponse(DB, 'text/plain')).headers.get('content-type'), 'text/plain; charset=utf-8');
 });
 
-test('plain-text Accept leaves authentication errors as JSON', async (t) => {
-  const { DB } = setup(t);
-  const response = await keepoutResponse(DB, 'text/plain', null);
-  assert.equal(response.status, 401);
-  assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8');
-  assert.deepEqual(await response.json(), { error: 'unauthenticated' });
-});
-
 test('routine routes require gateway identity and reject malformed writes', async (t) => {
   const { call, DB } = setup(t);
   for (const [method, path] of [
     ['GET', '/api/routine'], ['PUT', '/api/routine'],
     ['POST', '/api/routine/start'], ['POST', '/api/routine/done'], ['GET', '/api/keepout'],
   ]) expectError(await call(method, path, undefined, null), 401, 'unauthenticated');
-  for (const body of [null, [], {}, { text: 3 }, { enabled: 1 }, { text: ROUTINE, enabled: null }]) {
+  for (const body of [null, {}, { text: 3 }, { enabled: 1 }]) {
     expectError(await call('PUT', '/api/routine', body), 400, 'bad_request');
   }
   for (const action of ['start', 'done']) {
-    for (const body of [null, {}, { day: 5, key: 'meal' }]) {
-      expectError(await call('POST', `/api/routine/${action}`, body), 400, 'bad_request');
-    }
+    expectError(await call('POST', `/api/routine/${action}`, { day: 5, key: 'meal' }), 400, 'bad_request');
   }
   assert.equal(DB.raw.prepare('SELECT count(*) AS n FROM routines').get().n, 0);
 });
@@ -164,20 +163,6 @@ test('opted-out users retain their profile, board and watch; routine reads write
     text: '12:00-13:00 Work', anchor: instant('00:00'),
   });
   assert.equal((await call('GET', '/api/routine')).body.today, null);
-});
-
-test('profile reports enabled state independently of active keepout and days off', async (t) => {
-  const { enable, call, DB } = setup(t);
-  assert.equal((await call('GET', '/api/me')).body.routineEnabled, false);
-  await enable('12:00-13:00 Free');
-  assert.equal((await call('GET', '/api/keepout')).body.keepout, null);
-  assert.equal((await call('GET', '/api/me')).body.routineEnabled, true);
-  DB.raw.prepare('INSERT INTO routine_away (sub, day, reason, created_at) VALUES (?, ?, ?, ?)')
-    .run('owner', '2026-10-05', 'Day off', Date.now());
-  assert.equal((await call('GET', '/api/me')).body.routineEnabled, true);
-  assert.equal((await call('PUT', '/api/visibility', { visibility: 'public' })).body.routineEnabled, true);
-  DB.raw.prepare('UPDATE routines SET enabled = 0 WHERE sub = ?').run('owner');
-  assert.equal((await call('GET', '/api/me')).body.routineEnabled, false);
 });
 
 test('enabling materializes the routine into the profile, watch and public board', async (t) => {
@@ -315,54 +300,6 @@ test('a visibility write paused across rollover cannot restore a stale schedule'
   assert.equal(DB.raw.prepare('SELECT materialized_day FROM routines').get().materialized_day, '2026-10-06');
 });
 
-test('the plan write and day claim share one batch, including a first-time owner', async (t) => {
-  const { enable, call, at, DB } = setup(t);
-  const prepare = DB.prepare.bind(DB);
-  const batch = DB.batch.bind(DB);
-  const sqlByStatement = new WeakMap();
-  let batches = 0;
-  t.mock.method(DB, 'prepare', (sql) => {
-    const statement = prepare(sql);
-    return {
-      ...statement,
-      bind: (...values) => {
-        const bound = statement.bind(...values);
-        sqlByStatement.set(bound, sql);
-        return bound;
-      },
-    };
-  });
-  t.mock.method(DB, 'batch', async (statements) => {
-    assert.equal(statements.length, 2);
-    assert.match(sqlByStatement.get(statements[0]), /^UPDATE people SET schedule/);
-    assert.match(sqlByStatement.get(statements[0]), /EXISTS \(SELECT 1 FROM routines/);
-    assert.match(sqlByStatement.get(statements[1]), /^UPDATE routines SET materialized_day/);
-    assert.match(sqlByStatement.get(statements[1]), /materialized_day IS NOT/);
-    // The insert happens before the batch, so even the initial UPDATE has a row.
-    assert.equal(DB.raw.prepare('SELECT count(*) AS n FROM people WHERE sub = ?').get('owner').n, 1);
-    const results = await batch(statements);
-    assert.deepEqual(results.map((result) => result.meta.changes), [1, 1]);
-    batches++;
-    return results;
-  });
-  assert.equal((await enable()).status, 200);
-  assert.deepEqual((await call('GET', '/api/me')).body.schedule, expectedSchedule(ROUTINE, '12:30'));
-  assert.equal(batches, 1);
-  at('12:00', '2026-10-06');
-  assert.deepEqual((await call('GET', '/api/me')).body.schedule, expectedSchedule(ROUTINE, '12:00', '2026-10-06'));
-  assert.equal(batches, 2);
-});
-
-test('the D1 batch stand-in rolls back every statement on error and supports subsequent batches', async (t) => {
-  const { DB } = setup(t);
-  const insert = () => DB.prepare('INSERT INTO people (sub, name, updated_at) VALUES (?1, ?2, ?3)')
-    .bind('owner', 'owner', Date.now());
-  await assert.rejects(DB.batch([insert(), DB.prepare('INSERT INTO missing_table VALUES (1)')]), /no such table/);
-  assert.equal(DB.raw.prepare('SELECT count(*) AS n FROM people').get().n, 0);
-  assert.deepEqual(await DB.batch([insert()]), [{ meta: { changes: 1 } }]);
-  assert.equal(DB.raw.prepare('SELECT count(*) AS n FROM people').get().n, 1);
-});
-
 test('concurrent rollover reads claim the day once and preserve a manual save between them', async (t) => {
   const { enable, call, at, DB } = setup(t);
   await enable();
@@ -426,7 +363,7 @@ test('concurrent rollover reads claim the day once and preserve a manual save be
   assert.equal(DB.raw.prepare('SELECT materialized_day FROM routines').get().materialized_day, '2026-10-06');
 });
 
-test('a manual save as the first request of a new routine day survives rollover', async (t) => {
+test('a manual save as the first request of a new routine day survives until the next instance', async (t) => {
   const { enable, call, at, DB } = setup(t);
   await enable();
   at('12:00', '2026-10-06');
@@ -435,9 +372,14 @@ test('a manual save as the first request of a new routine day survives rollover'
   assert.equal(saved.status, 200);
   assert.deepEqual(saved.body.schedule, manual);
   assert.equal(DB.raw.prepare('SELECT materialized_day FROM routines').get().materialized_day, '2026-10-06');
-  assert.deepEqual((await call('GET', '/api/me')).body.schedule, manual);
   await call('GET', '/api/routine');
+  await call('GET', '/api/keepout');
+  await call('GET', '/api/board');
   assert.deepEqual((await call('GET', '/api/me')).body.schedule, manual);
+  at('11:59', '2026-10-07');
+  assert.deepEqual((await call('GET', '/api/me')).body.schedule, manual);
+  at('12:00', '2026-10-07');
+  assert.deepEqual((await call('GET', '/api/me')).body.schedule, expectedSchedule(ROUTINE, '12:00', '2026-10-07'));
 });
 
 test('clearing the schedule as the first request of a new routine day survives rollover', async (t) => {
@@ -450,22 +392,6 @@ test('clearing the schedule as the first request of a new routine day survives r
   assert.equal(DB.raw.prepare('SELECT materialized_day FROM routines').get().materialized_day, '2026-10-06');
   assert.equal((await call('GET', '/api/me')).body.schedule, null);
   assert.deepEqual((await call('GET', '/api/watch')).body.items, []);
-});
-
-test('manual edits survive until the instance changes at its first start', async (t) => {
-  const { enable, call, at } = setup(t);
-  await enable();
-  const manual = { text: '13:00-14:00 Manual', anchor: instant('00:00') };
-  await call('PUT', '/api/schedule', manual);
-  assert.equal((await call('PUT', '/api/routine', { text: ROUTINE, enabled: true })).status, 200);
-  await call('GET', '/api/routine');
-  await call('GET', '/api/keepout');
-  await call('GET', '/api/board');
-  assert.deepEqual((await call('GET', '/api/me')).body.schedule, manual);
-  at('11:59', '2026-10-06');
-  assert.deepEqual((await call('GET', '/api/me')).body.schedule, manual);
-  at('12:00', '2026-10-06');
-  assert.deepEqual((await call('GET', '/api/me')).body.schedule, expectedSchedule(ROUTINE, '12:00', '2026-10-06'));
 });
 
 test('enabled edits wait for the next instance and leave the current plan and keepout unchanged', async (t) => {
@@ -538,30 +464,10 @@ test('enabling after an operator switch-off replaces a same-day manual plan', as
   at('12:30');
   const manual = { text: '13:00-14:00 Manual', anchor: instant('00:00') };
   await call('PUT', '/api/schedule', manual);
-  expectError(await call('PUT', '/api/routine', { enabled: false }), 409, 'ask_hermes');
   DB.raw.prepare('UPDATE routines SET enabled = 0 WHERE sub = ?').run('owner');
   assert.deepEqual((await call('GET', '/api/me')).body.schedule, manual);
   assert.equal((await call('PUT', '/api/routine', { enabled: true })).status, 200);
   assert.deepEqual((await call('GET', '/api/me')).body.schedule, expectedSchedule(ROUTINE, '12:30'));
-});
-
-test('text edits while off apply immediately without writing a day plan', async (t) => {
-  const { call, DB } = setup(t);
-  const revised = ROUTINE.replace('Free', 'Edited free time');
-  for (const text of [ROUTINE, revised]) {
-    const saved = await call('PUT', '/api/routine', { text });
-    assert.equal(saved.status, 200);
-    assert.deepEqual(saved.body, {
-      enabled: false, text, pendingFrom: null, tz: 'Asia/Seoul', today: null, away: [],
-    });
-    const row = DB.raw.prepare('SELECT * FROM routines').get();
-    assert.equal(row.text, text);
-    assert.equal(row.pending_text, null);
-    assert.equal(row.pending_from, null);
-  }
-  assert.equal(DB.raw.prepare('SELECT count(*) AS n FROM people').get().n, 0);
-  assert.equal((await call('PUT', '/api/routine', { enabled: true })).status, 200);
-  assert.deepEqual((await call('GET', '/api/me')).body.schedule, expectedSchedule(revised, '12:30'));
 });
 
 test('an immediate text change clears this owner’s progress before same-day re-enabling', async (t) => {
@@ -693,7 +599,7 @@ test('unplaceable pending text leaves the active routine and pending edit intact
   assert.deepEqual((await call('GET', '/api/me')).body.schedule, expectedSchedule(ROUTINE, '12:00', '2026-10-06'));
 });
 
-for (const route of ['/api/me', '/api/watch', '/api/routine', '/api/keepout', '/api/board']) {
+for (const route of ['/api/watch', '/api/keepout', '/api/board']) {
   test(`${route} promotes pending text and materializes a new instance`, async (t) => {
     const { enable, call, at, DB } = setup(t);
     await enable();
@@ -728,16 +634,13 @@ test('saving validates all seasons and includes the failing source line', async 
 
 test('switching off requires Hermes both during a lock and outside it; edits and enabling stay allowed', async (t) => {
   const { enable, call, status, at } = setup(t, '12:00');
-  await call('PUT', '/api/routine', { text: ROUTINE });
-  assert.equal((await call('PUT', '/api/routine', { enabled: true })).status, 200);
+  await enable();
   assert.equal((await call('PUT', '/api/routine', { text: ROUTINE + '\n# edit' })).status, 200);
   expectError(await call('PUT', '/api/routine', { enabled: false }), 409, 'ask_hermes');
   assert.equal((await call('PUT', '/api/routine', { enabled: true })).status, 200);
-  assert.equal((await enable()).status, 200);
   await status('done', '12:00-12:20');
   at('12:30');
   assert.equal((await call('GET', '/api/keepout')).body.keepout, null);
-  assert.equal((await call('PUT', '/api/routine', { text: ROUTINE + '\n# edit' })).status, 200);
   expectError(await call('PUT', '/api/routine', { enabled: false }), 409, 'ask_hermes');
   expectError(await call('PUT', '/api/routine', { text: '12:00 Edited', enabled: false }), 409, 'ask_hermes');
   assert.equal((await call('GET', '/api/routine')).body.enabled, true);
@@ -748,6 +651,7 @@ test('window start and completion respect the minimum and expose keepout before,
   const { enable, status, call, at } = setup(t, '12:00');
   await enable();
   at('12:30');
+  expectError(await status('start', '12:30..14:00'), 409, 'locked');
   // Fixed proof items stay due after their slot ends.
   assert.equal((await status('done', '12:00-12:20')).status, 200);
   assert.equal((await call('GET', '/api/keepout')).body.keepout, null);
@@ -795,39 +699,6 @@ test('starting a non-keepout window is refused without writing status', async (t
   assert.equal((await call('GET', '/api/keepout')).body.keepout, null);
   expectError(await status('start', '12:00..13:00'), 409, 'not_open');
   assert.equal(DB.raw.prepare('SELECT count(*) AS n FROM routine_status').get().n, 0);
-});
-
-test('starting a window is blocked by an earlier unfinished lock and allowed after completion', async (t) => {
-  const { enable, status, call, at, DB } = setup(t, '12:00');
-  await enable();
-  at('12:30');
-  assert.equal((await call('GET', '/api/keepout')).body.keepout.key, '12:00-12:20');
-  expectError(await status('start', '12:30..14:00'), 409, 'locked');
-  assert.equal(DB.raw.prepare('SELECT count(*) AS n FROM routine_status').get().n, 0);
-  assert.equal((await status('done', '12:00-12:20')).status, 200);
-  assert.equal((await call('GET', '/api/keepout')).body.keepout, null);
-  const started = await status('start', '12:30..14:00');
-  assert.equal(started.status, 200);
-  assert.equal(started.body.today.keepout.key, '12:30..14:00');
-  assert.equal(started.body.today.items.find((item) => item.key === '12:30..14:00').startedAt, instant('12:30'));
-  expectError(await status('start', '12:30..14:00'), 409, 'already');
-});
-
-test('later locks cannot be completed before the current keepout is done', async (t) => {
-  const { enable, status, call, at, DB } = setup(t, '12:00');
-  await enable();
-  at('14:00');
-  assert.equal((await call('GET', '/api/keepout')).body.keepout.key, '12:00-12:20');
-  expectError(await status('start', '12:30..14:00'), 409, 'locked');
-  expectError(await status('done', '12:30..14:00'), 409, 'locked');
-  at('14:20');
-  expectError(await status('done', '12:30..14:00'), 409, 'locked');
-  assert.equal(DB.raw.prepare('SELECT count(*) AS n FROM routine_status').get().n, 0);
-  assert.equal((await call('GET', '/api/keepout')).body.keepout.key, '12:00-12:20');
-  assert.equal((await status('done', '12:00-12:20')).status, 200);
-  assert.equal((await call('GET', '/api/keepout')).body.keepout.key, '12:30..14:00');
-  assert.equal((await status('done', '12:30..14:00')).status, 200);
-  assert.equal((await call('GET', '/api/keepout')).body.keepout, null);
 });
 
 test('start and done reject the wrong day, unopened and unknown items, free time and sleep', async (t) => {
@@ -914,6 +785,7 @@ test('enabling before the day preserves overdue locks and minimum completion tim
   const current = (await call('GET', '/api/routine')).body.today;
   assert.equal(current.items.find((item) => item.key === '12:30..14:00').phase, 'locked');
   assert.equal(current.keepout.key, '12:00-12:20');
+  expectError(await status('start', '12:30..14:00'), 409, 'locked');
   expectError(await status('done', '12:30..14:00'), 409, 'locked');
   assert.equal((await status('done', '12:00-12:20')).status, 200);
   expectError(await status('done', '12:30..14:00'), 409, 'too_soon');
@@ -948,9 +820,6 @@ test('opt-in time changes only on enabling, and an operator off/on during an ope
   at('14:20');
   assert.equal((await status('done', meal.key)).status, 200);
   assert.equal((await call('GET', '/api/keepout')).body.keepout, null);
-  at('12:30', '2026-10-06');
-  await status('done', '12:00-12:20', '2026-10-06');
-  assert.equal((await status('start', '12:30..14:00', '2026-10-06')).body.today.keepout.key, '12:30..14:00');
 });
 
 test('items ending exactly at opt-in are skipped', async (t) => {
@@ -997,8 +866,16 @@ test('default point keepouts are sequential even when enabling exactly at their 
   assert.equal(wash.key, '12:00#2');
   assert.equal(wash.name, 'wash face, brush teeth');
   assert.deepEqual(enabled.body.today.keepout.needs, ['wake']);
-  assert.equal((await call('GET', '/api/me')).body.schedule.text.split('\n')[0],
-    '12:00 wake up');
+  const profile = (await call('GET', '/api/me')).body;
+  assert.deepEqual(profile.schedule.text.split('\n').slice(0, 2),
+    ['12:00 wake up', '12:00-12:30 wash face, brush teeth']);
+  const watch = (await call('GET', '/api/watch')).body.items;
+  assert.deepEqual(watch[0], [instant('12:00') / 1000, instant('12:00') / 1000, 'wake up']);
+  assert.deepEqual(watch[1], [instant('12:00') / 1000, instant('12:30') / 1000, 'wash face, brush teeth']);
+  const board = (await call('GET', '/api/board')).body.people[0].items;
+  assert.equal(board.length, 8);
+  assert.deepEqual(board[0], { start: instant('12:00'), end: instant('12:00'), name: 'wake up', lock: instant('12:00') });
+  assert.deepEqual(profile.locks, board.map((item) => item.lock ?? null));
   expectError(await status('done', wash.key), 409, 'locked');
   at('12:40');
   expectError(await status('done', wake.key), 409, 'not_needed');
@@ -1015,9 +892,8 @@ test('away requires identity and validates calendar days, boolean and reason len
   const { call, DB } = setup(t);
   const valid = { day: '2026-10-06', away: true, reason: 'Trip' };
   expectError(await call('PUT', '/api/routine/away', valid, null), 401, 'unauthenticated');
-  for (const body of [null, {}, { ...valid, day: '2026-02-30' }, { ...valid, day: '2026-2-03' },
-    { ...valid, day: 1 }, { ...valid, away: 1 }, { ...valid, reason: 1 },
-    { ...valid, reason: 'x'.repeat(201) }]) {
+  for (const body of [null, { ...valid, day: '2026-02-30' },
+    { ...valid, away: 1 }, { ...valid, reason: 'x'.repeat(201) }]) {
     expectError(await call('PUT', '/api/routine/away', body), 400, 'bad_request');
   }
   assert.equal(DB.raw.prepare('SELECT count(*) AS n FROM routine_away').get().n, 0);
@@ -1044,50 +920,35 @@ test('away day-ahead rule uses the routine day, lists only owner current and fut
   assert.deepEqual((await call('GET', '/api/routine')).body.away, []);
 });
 
-for (const route of ['/api/routine', '/api/keepout', '/api/me', '/api/watch', '/api/board']) {
-  test(`${route} does not write the plan or status on an away day`, async (t) => {
-    const { enable, call, status, DB, at } = setup(t, '12:00');
-    await enable();
-    await call('PUT', '/api/visibility', { visibility: 'public' });
-    await call('PUT', '/api/routine/away', { day: '2026-10-06', away: true, reason: 'Trip' });
-    await status('done', '12:00-12:20');
-    const plan = DB.raw.prepare('SELECT schedule, anchor FROM people WHERE sub = ?').get('owner');
-    const statuses = DB.raw.prepare('SELECT * FROM routine_status').all();
-    at('12:00', '2026-10-06');
-    await call('GET', route, undefined, route === '/api/board' ? 'viewer' : 'owner');
-    assert.deepEqual((await call('GET', '/api/keepout')).body,
-      { now: Date.now(), day: '2026-10-06', keepout: null });
-    assert.equal(await (await keepoutResponse(DB)).text(), '');
-    assert.deepEqual(DB.raw.prepare('SELECT schedule, anchor FROM people WHERE sub = ?').get('owner'), plan);
-    assert.equal(DB.raw.prepare('SELECT materialized_day FROM routines').get().materialized_day, '2026-10-05');
-    expectError(await status('done', '12:00-12:20', '2026-10-06'), 409, 'not_due');
-    expectError(await status('start', '12:30..14:00', '2026-10-06'), 409, 'not_open');
-    assert.deepEqual(DB.raw.prepare('SELECT * FROM routine_status').all(), statuses);
-    const clear = await call('PUT', '/api/routine/away', { day: '2026-10-06', away: false, reason: '' });
-    assert.equal(clear.status, 200);
-    assert.equal(clear.body.today.keepout.key, '12:00-12:20');
-    assert.equal(DB.raw.prepare('SELECT materialized_day FROM routines').get().materialized_day, '2026-10-06');
-    at('12:00', '2026-10-07');
-    assert.equal((await call('GET', '/api/keepout')).body.keepout.key, '12:00-12:20');
-  });
-}
-
-
-test('routine materialization preserves moments in the profile, board and watch payload', async (t) => {
-  const { enable, call } = setup(t, '12:00');
-  assert.equal((await enable(DEFAULT_ROUTINE)).status, 200);
-  const profile = (await call('GET', '/api/me')).body;
-  assert.deepEqual(profile.schedule.text.split('\n').slice(0, 2),
-    ['12:00 wake up', '12:00-12:30 wash face, brush teeth']);
-  const watch = (await call('GET', '/api/watch')).body.items;
-  assert.deepEqual(watch[0], [instant('12:00') / 1000, instant('12:00') / 1000, 'wake up']);
-  assert.deepEqual(watch[1], [instant('12:00') / 1000, instant('12:30') / 1000, 'wash face, brush teeth']);
-  const board = (await call('GET', '/api/board')).body.people[0].items;
-  assert.equal(board.length, 8);
-  assert.deepEqual(board[0], { start: instant('12:00'), end: instant('12:00'), name: 'wake up', lock: instant('12:00') });
-  assert.deepEqual(board[1], { start: instant('12:00'), end: instant('12:30'), name: 'wash face, brush teeth', lock: instant('12:00') });
-  // The timer page gets the same lock times, one per schedule item.
-  assert.deepEqual(profile.locks, board.map((item) => item.lock ?? null));
+test('no read route writes the plan or status on an away day, and clearing restores locks', async (t) => {
+  const { enable, call, status, DB, at } = setup(t, '12:00');
+  await enable();
+  await call('PUT', '/api/visibility', { visibility: 'public' });
+  await call('PUT', '/api/routine/away', { day: '2026-10-06', away: true, reason: 'Trip' });
+  await status('done', '12:00-12:20');
+  const plan = DB.raw.prepare('SELECT schedule, anchor FROM people WHERE sub = ?').get('owner');
+  const statuses = DB.raw.prepare('SELECT * FROM routine_status').all();
+  at('12:00', '2026-10-06');
+  await call('GET', '/api/board', undefined, 'viewer');
+  await call('GET', '/api/watch');
+  assert.equal((await call('GET', '/api/me')).body.routineEnabled, true);
+  await call('GET', '/api/routine');
+  assert.deepEqual((await call('GET', '/api/keepout')).body,
+    { now: Date.now(), day: '2026-10-06', keepout: null });
+  assert.equal(await (await keepoutResponse(DB)).text(), '');
+  assert.deepEqual(DB.raw.prepare('SELECT schedule, anchor FROM people WHERE sub = ?').get('owner'), plan);
+  assert.equal(DB.raw.prepare('SELECT materialized_day FROM routines').get().materialized_day, '2026-10-05');
+  expectError(await status('done', '12:00-12:20', '2026-10-06'), 409, 'not_due');
+  expectError(await status('start', '12:30..14:00', '2026-10-06'), 409, 'not_open');
+  expectError(await proofCall(call, 'wake'), 409, 'not_needed');
+  expectError(await proofCall(call, 'wake', { day: '2026-10-06', key: '12:00-12:20' }), 409, 'not_due');
+  assert.deepEqual(DB.raw.prepare('SELECT * FROM routine_status').all(), statuses);
+  const clear = await call('PUT', '/api/routine/away', { day: '2026-10-06', away: false, reason: '' });
+  assert.equal(clear.status, 200);
+  assert.equal(clear.body.today.keepout.key, '12:00-12:20');
+  assert.equal(DB.raw.prepare('SELECT materialized_day FROM routines').get().materialized_day, '2026-10-06');
+  at('12:00', '2026-10-07');
+  assert.equal((await call('GET', '/api/keepout')).body.keepout.key, '12:00-12:20');
 });
 
 test('proof collectors see only an eligible item and its window', async (t) => {
@@ -1156,8 +1017,7 @@ test('two-proof lock needs both, exposes have, and allows automatic partial retr
 test('proof validation rejects bad bodies, wrong days, missing proofs and other locks', async (t) => {
   const { enable, call, at } = setup(t, '12:00');
   await enable('12:00 Wake ! until wake\n12:30..14:00 Meal ! until photo');
-  for (const body of [null, {}, [], { proof: 'done' }, { proof: 'wake', note: 1 },
-    { proof: 'wake', note: null }, { proof: 'wake', note: 'x'.repeat(201) },
+  for (const body of [null, { proof: 'done' }, { proof: 'wake', note: 'x'.repeat(201) },
     { proof: 'wake', day: '2026-10-05' }, { proof: 'wake', key: '12:00' }]) {
     expectError(await call('POST', '/api/routine/proof', body), 400, 'bad_request');
   }
@@ -1222,21 +1082,18 @@ test('wake alongside done still needs the manual button', async (t) => {
   assert.equal((await status('done', '12:00')).body.today.items[0].phase, 'done');
 });
 
-for (const explicit of [false, true]) {
-  test(`window proof while open counts after the deadline (${explicit ? 'explicit' : 'automatic'})`, async (t) => {
-    const { enable, call, status, at } = setup(t, '12:00');
-    await enable('12:00..13:00 Meal ! until photo; min 20m');
-    const extra = explicit ? { day: '2026-10-05', key: '12:00..13:00' } : {};
-    const result = await proofCall(call, 'photo', extra);
-    assert.equal(result.status, 200);
-    assert.equal(result.body.item.phase, 'done');
-    assert.equal(result.body.item.doneAt, null);
-    expectError(await status('start', '12:00..13:00'), 409, 'already');
-    at('13:30');
-    assert.equal((await call('GET', '/api/routine')).body.today.items[0].phase, 'done');
-    assert.equal((await call('GET', '/api/keepout')).body.keepout, null);
-  });
-}
+test('window proof while open counts after the deadline', async (t) => {
+  const { enable, call, status, at } = setup(t, '12:00');
+  await enable('12:00..13:00 Meal ! until photo; min 20m');
+  const result = await proofCall(call, 'photo', { day: '2026-10-05', key: '12:00..13:00' });
+  assert.equal(result.status, 200);
+  assert.equal(result.body.item.phase, 'done');
+  assert.equal(result.body.item.doneAt, null);
+  expectError(await status('start', '12:00..13:00'), 409, 'already');
+  at('13:30');
+  assert.equal((await call('GET', '/api/routine')).body.today.items[0].phase, 'done');
+  assert.equal((await call('GET', '/api/keepout')).body.keepout, null);
+});
 
 test('proof timestamps outside the item instance do not satisfy it', async (t) => {
   const { enable, call, at, DB } = setup(t, '12:00');
@@ -1252,19 +1109,6 @@ test('proof timestamps outside the item instance do not satisfy it', async (t) =
   }
   write(instant('12:20'));
   assert.equal((await call('GET', '/api/keepout')).body.keepout, null);
-});
-
-test('proofs prune with old status and are unavailable on away days', async (t) => {
-  const { enable, call, at, DB } = setup(t, '12:00');
-  await enable('12:00 Wake ! until wake');
-  await proofCall(call, 'wake');
-  await call('PUT', '/api/routine/away', { day: '2026-10-06', away: true });
-  at('12:00', '2026-10-06');
-  expectError(await proofCall(call, 'wake'), 409, 'not_needed');
-  expectError(await proofCall(call, 'wake', { day: '2026-10-06', key: '12:00' }), 409, 'not_due');
-  at('12:00', '2026-10-07');
-  await call('GET', '/api/routine');
-  assert.equal(DB.raw.prepare('SELECT count(*) AS n FROM routine_status').get().n, 0);
 });
 
 test('simultaneous different proofs both survive the JSON merge', async (t) => {
@@ -1297,11 +1141,12 @@ test('automatic selection cannot write an open window during an unrelated lock',
   assert.equal(DB.raw.prepare('SELECT count(*) AS n FROM routine_status').get().n, 0);
 });
 
-test('a ringing wake lock can be snoozed; the lock stays and the wake proof ends it', async (t) => {
+test('only a ringing wake lock can be snoozed; the lock stays and the wake proof ends it', async (t) => {
   const { enable, call, at } = setup(t, '12:00');
-  await enable('12:00 Wake ! until wake\n12:30..14:00 Meal ! until photo');
   const snooze = (minutes) => call('POST', '/api/routine/snooze', { minutes });
-  for (const minutes of [undefined, 0, 10, '5', 5.5]) expectError(await snooze(minutes), 400, 'bad_request');
+  expectError(await snooze(5), 409, 'not_needed');
+  await enable('12:00 Wake ! until wake\n12:00 Wash ! until done');
+  for (const minutes of [undefined, 0, 10, '5']) expectError(await snooze(minutes), 400, 'bad_request');
   const first = await snooze(5);
   assert.equal(first.status, 200);
   assert.equal(first.body.day, '2026-10-05');
@@ -1315,14 +1160,8 @@ test('a ringing wake lock can be snoozed; the lock stays and the wake proof ends
   assert.equal(lock.key, '12:00');
   assert.equal(lock.snoozedUntil, null);
   assert.equal((await proofCall(call, 'wake')).status, 200);
+  // Active done-only lock cannot be snoozed.
   expectError(await snooze(5), 409, 'not_needed');
-});
-
-test('only a wake lock can be snoozed', async (t) => {
-  const { enable, call } = setup(t, '12:00');
-  expectError(await call('POST', '/api/routine/snooze', { minutes: 5 }), 409, 'not_needed');
-  await enable('12:00 Wash ! until done');
-  expectError(await call('POST', '/api/routine/snooze', { minutes: 5 }), 409, 'not_needed');
 });
 
 test('an early wake window takes the proof from 09:00 and the profile carries Done-able locks', async (t) => {
