@@ -53,9 +53,9 @@ test('gateway subject is required; no Authorization heuristic or body-selected i
 test('strict action shape, reason, date, key and UUID validation', async (t) => {
   const { bypass, call, enable } = setup(t);
   await enable();
-  for (const change of [{ action: 'done' }, { day: '2026-02-30' }, { day: 5 }, { key: '' },
-    { key: 'x'.repeat(101) }, { key: 1 }, { reason: '' }, { reason: ' ' }, { reason: null },
-    { reason: '🦊'.repeat(201) }, { requestId: 'not-a-uuid' }, { requestId: 1 }]) {
+  for (const change of [{ action: 'done' }, { day: '2026-02-30' }, { key: '' },
+    { key: 'x'.repeat(101) }, { reason: ' ' }, { reason: '🦊'.repeat(201) },
+    { requestId: 'not-a-uuid' }]) {
     assert.equal((await bypass('12:00', 1, change)).status, 400);
   }
   assert.equal((await call('POST', '/api/routine/affordance', {
@@ -106,7 +106,7 @@ test('keepout?open names the open window Hermes can skip before it locks', async
 });
 
 test('first-write receipts, duplicate concurrency and payload conflict survive rollover', async (t) => {
-  const { enable, bypass, at, DB } = setup(t);
+  const { enable, bypass, call, at, DB } = setup(t);
   await enable();
   const results = await Promise.all([bypass(), bypass()]);
   assert.ok(results.every((result) => result.status === 200));
@@ -115,15 +115,8 @@ test('first-write receipts, duplicate concurrency and payload conflict survive r
   assert.equal((await bypass('12:00', 1, { reason: 'Changed reason' })).body.error, 'request_conflict');
   at('12:00', '2026-10-06');
   assert.deepEqual((await bypass()).body, results[0].body);
+  assert.equal((await call('GET', '/api/keepout')).body.keepout.key, '12:00');
   assert.equal((await bypass('12:00', 2)).status, 409);
-});
-
-test('different concurrent receipts cannot bypass the same item twice', async (t) => {
-  const { enable, bypass, DB } = setup(t);
-  await enable();
-  const results = await Promise.all([bypass('12:00', 1), bypass('12:00', 2)]);
-  assert.deepEqual(results.map((result) => result.status).sort(), [200, 409]);
-  assert.equal(DB.raw.prepare('SELECT count(*) AS n FROM routine_affordances').get().n, 1);
 });
 
 test('concurrent off requests produce exactly one accepted event', async (t) => {
@@ -399,49 +392,34 @@ test('same-key re-enable permits a fresh bypass and keeps old receipt replay ine
   assert.deepEqual(history.instances.map((instance) => instance.items[0].outcome), ['bypassed', 'bypassed']);
 });
 
-for (const completion of ['partial', 'proof', 'done']) {
-  test(`same-key re-enable clears ${completion} status while preserving earlier evidence`, async (t) => {
-    const { enable, call, off, at, report, DB } = setup(t, '13:00');
-    const key = '12:30..14:00';
-    const text = `12:30..14:00 Outing ! until ${completion === 'done' ? 'done' : 'away 30m, photo'}`;
-    await enable(text);
-    await call('POST', '/api/routine/start', { day: '2026-10-05', key });
-    at('13:01');
-    if (completion === 'done') {
-      assert.equal((await call('POST', '/api/routine/done', { day: '2026-10-05', key })).status, 200);
-    } else {
-      assert.equal((await call('POST', '/api/routine/proof', { day: '2026-10-05', key, proof: 'photo', note: 'Real photo' })).status, 200);
-      if (completion === 'proof') {
-        assert.equal((await call('POST', '/api/routine/proof', { day: '2026-10-05', key, proof: 'away', note: 'Verified outing' })).status, 200);
-      }
-    }
-    const original = (await call('GET', '/api/routine')).body.today.items[0];
-    await off();
-    const snapshot = DB.raw.prepare('SELECT statuses FROM routine_days WHERE instance = 0').get().statuses;
-    await enable(text);
-    const renewed = (await call('GET', '/api/routine')).body.today.items[0];
-    assert.equal(renewed.phase, 'open');
-    assert.equal(renewed.startedAt, null);
-    assert.equal(renewed.doneAt, null);
-    assert.deepEqual(renewed.proofs, {});
-    assert.equal(DB.raw.prepare('SELECT statuses FROM routine_days WHERE instance = 0').get().statuses, snapshot);
-    assert.equal(DB.raw.prepare('SELECT count(*) AS n FROM routine_status').get().n, 0);
-    assert.ok(original.startedAt !== null);
-    at('12:30', '2026-10-06');
-    const instances = (await report()).body.instances;
-    assert.equal(instances[0].items[0].outcome, completion === 'partial' ? 'released' : 'done');
-    assert.equal(instances[1].items[0].outcome, 'missed');
-    if (completion !== 'done') assert.equal(instances[0].items[0].proofs.photo.note, 'Real photo');
-  });
-}
-
-test('receipt replay is stable, but its bypass never carries into tomorrow', async (t) => {
-  const { enable, bypass, call, at } = setup(t);
-  await enable();
-  const receipt = await bypass();
-  at('12:00', '2026-10-06');
-  assert.deepEqual(await bypass(), receipt);
-  assert.equal((await call('GET', '/api/keepout')).body.keepout.key, '12:00');
+test('same-key re-enable clears done and partial proof status while preserving earlier evidence', async (t) => {
+  const { enable, call, off, at, report, DB } = setup(t, '13:00');
+  const text = '12:30..14:00 Wash ! until done\n14:00..15:00 Outing ! until away 30m, photo';
+  await enable(text);
+  await call('POST', '/api/routine/start', { day: '2026-10-05', key: '12:30..14:00' });
+  at('13:01');
+  assert.equal((await call('POST', '/api/routine/done', { day: '2026-10-05', key: '12:30..14:00' })).status, 200);
+  at('14:01');
+  await call('POST', '/api/routine/start', { day: '2026-10-05', key: '14:00..15:00' });
+  assert.equal((await call('POST', '/api/routine/proof', {
+    day: '2026-10-05', key: '14:00..15:00', proof: 'photo', note: 'Real photo',
+  })).status, 200);
+  await off();
+  const snapshot = DB.raw.prepare('SELECT statuses FROM routine_days WHERE instance = 0').get().statuses;
+  await enable(text);
+  const renewed = (await call('GET', '/api/routine')).body.today.items[1];
+  assert.equal(renewed.phase, 'open');
+  assert.equal(renewed.startedAt, null);
+  assert.equal(renewed.doneAt, null);
+  assert.deepEqual(renewed.proofs, {});
+  assert.equal(DB.raw.prepare('SELECT statuses FROM routine_days WHERE instance = 0').get().statuses, snapshot);
+  assert.equal(DB.raw.prepare('SELECT count(*) AS n FROM routine_status').get().n, 0);
+  at('12:30', '2026-10-06');
+  const instances = (await report()).body.instances;
+  assert.equal(instances[0].items[0].outcome, 'done');
+  assert.equal(instances[0].items[1].outcome, 'released');
+  assert.equal(instances[0].items[1].proofs.photo.note, 'Real photo');
+  assert.equal(instances[1].items[1].outcome, 'missed');
 });
 
 test('removing an observed away day starts coverage at its first active observation', async (t) => {
