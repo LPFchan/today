@@ -87,16 +87,16 @@ final class Model {
            let seconds = Double(CommandLine.arguments[flag + 1]), seconds.isFinite, seconds > 0 {
             fakeKeepout = true
             session = .signedIn
-            let body: [String: Any] = [
-                "key": "fake", "name": L10n.tr("Today"), "kind": "fixed",
-                "since": now.timeIntervalSince1970 * 1000,
-                "until": now.addingTimeInterval(seconds).timeIntervalSince1970 * 1000,
-                "needs": wakeFlag == nil ? ["done"] : ["wake"], "canStart": false, "canDone": true,
-                "doneAfter": now.timeIntervalSince1970 * 1000,
-            ]
-            if let data = try? JSONSerialization.data(withJSONObject: body) {
-                keepout = try? JSONDecoder().decode(Keepout.self, from: data)
-            }
+            keepout = Keepout(
+                key: "fake",
+                name: L10n.tr("Today"),
+                kind: "fixed",
+                since: now,
+                until: now.addingTimeInterval(seconds),
+                needs: wakeFlag == nil ? ["done"] : ["wake"],
+                canDone: true,
+                doneAfter: now
+            )
         }
         #endif
         if !preview {

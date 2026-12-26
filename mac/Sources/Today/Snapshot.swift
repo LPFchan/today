@@ -53,14 +53,17 @@ enum Snapshot {
         // The keepout overlay, at a laptop screen's size.
         func lock(_ name: String, needs: [String], until: Double?, doneAfter: Double, canDone: Bool,
                   snoozedUntil: Double? = nil) -> Keepout {
-            let ms = { (minutes: Double) in at(minutes).timeIntervalSince1970 * 1000 }
-            let fields: [String: Any?] = [
-                "key": name, "name": name, "kind": "fixed", "since": ms(-5), "until": until.map(ms),
-                "needs": needs, "canStart": false, "canDone": canDone, "doneAfter": ms(doneAfter),
-                "snoozedUntil": snoozedUntil.map(ms),
-            ]
-            let data = try! JSONSerialization.data(withJSONObject: fields.mapValues { $0 ?? NSNull() })
-            return try! JSONDecoder().decode(Keepout.self, from: data)
+            Keepout(
+                key: name,
+                name: name,
+                kind: "fixed",
+                since: at(-5),
+                until: until.map(at),
+                needs: needs,
+                canDone: canDone,
+                doneAfter: at(doneAfter),
+                snoozedUntil: snoozedUntil.map(at)
+            )
         }
         let sleepNext = Item(start: at(30), end: at(90), name: "sleep")
         let locks: [(String, Keepout, Item?)] = [

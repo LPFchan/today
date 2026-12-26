@@ -1,6 +1,7 @@
 import { lang, t, translatePage, unlockSentence } from './i18n.js';
-import { ScheduleError, absoluteItems, dayState, formatClock, parseSchedule, serializeSchedule } from './schedule.js';
+import { ScheduleError, dayState, formatClock, parseSchedule } from './schedule.js';
 import { remainingNeeds } from './routine.js';
+import { createEditorController, createInitialState, formatDuration, scheduleMessage, timeRange } from './editor.js';
 
 const $ = (selector) => document.querySelector(selector);
 const el = {
@@ -70,31 +71,36 @@ const BOARD_REFRESH_MS = 60_000;
 const PLAN_CHECK_MS = 60_000;
 const PLAN_REFRESH_MS = 5 * 60_000;
 
-const state = {
-  me: null, // { sub, name, email }
-  visibility: 'private',
-  routineEnabled: null, // unknown until the signed-in profile is read
-  routineDay: null, // the auto-routine day the lock below belongs to
-  keepout: null, // my current auto-routine lock, if any
-  sendingKeepout: false, // a Done, I'm up or snooze is in flight
-  savingPlan: false,
-  schedule: null, // { text, anchor }
-  items: [], // absolute items of my schedule
-  board: null, // { people }
-  profileAt: 0, // when /api/me was last requested
-  profileSeq: 0, // bumped by every applied profile
-  profileReads: 0, // bumped by every started /api/me read
-  view: location.pathname.startsWith('/everyone') ? 'everyone' : 'mine',
-  completed: null,
-  pendingStart: null,
+const state = createInitialState({
+  pathname: location.pathname,
   alert: localStorage.getItem('today.alert') !== 'false',
-};
+});
+
+const {
+  applyProfile,
+  openEditor,
+  requestStart,
+  commit,
+  clearPlan,
+  saveDraft,
+  clearError,
+} = createEditorController({
+  state,
+  el,
+  t,
+  storage: localStorage,
+  location,
+  request,
+  loadProfile,
+  loadBoard,
+  renderAccount,
+  renderVisibility,
+  renderMine,
+  renderPreview,
+  showToast,
+});
 
 /* ---------- time helpers ---------- */
-
-function localMidnight(date = new Date()) {
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
-}
 
 const clockFormat = new Intl.DateTimeFormat(lang === 'ko' ? 'ko-KR' : 'en-GB', {
   hour: '2-digit',
@@ -151,44 +157,11 @@ async function request(method, path, body) {
   if (response.status === 401) throw new Error(t('signedOut'));
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const error = new Error(data.error ? scheduleMessage(data.error, data.line) : t('offline'));
+    const error = new Error(data.error ? scheduleMessage(data.error, data.line, t) : t('offline'));
     error.status = response.status;
     throw error;
   }
   return data;
-}
-
-function applyProfile(profile) {
-  state.profileSeq += 1;
-  const switched = state.me && state.me.sub !== profile.me.sub;
-  // A refresh that returns the same plan keeps completion tracking, so an
-  // item ending mid-request still flashes and chimes.
-  const samePlan = state.schedule?.text === profile.schedule?.text
-    && state.schedule?.anchor === profile.schedule?.anchor;
-  state.me = profile.me;
-  state.visibility = profile.visibility;
-  const wasRoutine = state.routineEnabled;
-  state.routineEnabled = typeof profile.routineEnabled === 'boolean' ? profile.routineEnabled : null;
-  state.routineDay = profile.routineDay ?? null;
-  state.keepout = profile.keepout ?? null;
-  state.schedule = profile.schedule;
-  // `locks` holds when each of my items locks, in order, while auto-routine is on.
-  state.items = profile.schedule
-    ? absoluteItems(parseSchedule(profile.schedule.text), profile.schedule.anchor)
-      .map((item, index) => ({ ...item, lock: profile.locks?.[index] ?? null }))
-    : [];
-  if (!samePlan) state.completed = null;
-  if (switched) location.reload();
-  renderAccount();
-  renderVisibility();
-  renderEditorRoutine();
-  if (el.editor.open) {
-    if (state.routineEnabled === true) el.planInput.value = state.schedule?.text ?? '';
-    else if (wasRoutine !== false && state.routineEnabled === false) el.planInput.value = loadDraft() ?? state.schedule?.text ?? '';
-    renderPreview();
-  }
-  renderMine(true);
-  el.main.removeAttribute('aria-busy');
 }
 
 async function loadProfile() {
@@ -214,22 +187,6 @@ async function loadBoard() {
   } catch (error) {
     if (!state.board) showToast(error.message);
   }
-}
-
-/* ---------- drafts: bound to the signed-in subject ---------- */
-
-const draftKey = () => `today.draft.${state.me?.sub ?? ''}`;
-
-function loadDraft() {
-  return state.me ? localStorage.getItem(draftKey()) : null;
-}
-
-function saveDraft(text) {
-  if (state.me) localStorage.setItem(draftKey(), text);
-}
-
-function clearDraft() {
-  if (state.me) localStorage.removeItem(draftKey());
 }
 
 /* ---------- views ---------- */
@@ -644,48 +601,6 @@ function armBackdropClose(dialog) {
   });
 }
 
-/** A translated string as nodes, with {placeholders} replaced by elements. */
-function fill(key, nodes) {
-  return t(key, Object.fromEntries(Object.keys(nodes).map((name) => [name, `{${name}}`])))
-    .split(/\{(\w+)\}/)
-    .map((part, index) => (index % 2 ? nodes[part] : part));
-}
-
-function scheduleMessage(code, line) {
-  let message = t(`err_${code}`);
-  if (message === `err_${code}`) message = t(`routineErr_${code}`);
-  if (message === `routineErr_${code}`) return t('offline');
-  return line ? t('errLine', { line }) + message : message;
-}
-
-function showError(message) {
-  if (!el.editor.open) openEditor();
-  el.previewGuide.hidden = true;
-  el.previewList.hidden = true;
-  el.previewTotal.hidden = true;
-  el.planError.textContent = message;
-  el.planError.hidden = false;
-  el.planInput.setAttribute('aria-invalid', 'true');
-  el.planInput.focus();
-}
-
-function clearError() {
-  el.planError.hidden = true;
-  el.planInput.removeAttribute('aria-invalid');
-}
-
-/** "12:00–13:00", or just "12:00" for a moment (a line sharing the next one's start). */
-function timeRange(item, format) {
-  return item.end > item.start ? `${format(item.start)}–${format(item.end)}` : format(item.start);
-}
-
-function duration(minutes) {
-  const h = Math.floor(minutes / 60);
-  const m = minutes % 60;
-  if (!h) return t('durationMinutes', { m });
-  return m ? t('duration', { h, m }) : t('durationHours', { h });
-}
-
 /** Show what the text in the editor turns into, or the format guide when it is blank. */
 function renderPreview() {
   const text = el.planInput.value;
@@ -700,7 +615,7 @@ function renderPreview() {
     items = parseSchedule(text);
   } catch (error) {
     if (!(error instanceof ScheduleError)) throw error;
-    el.planError.textContent = scheduleMessage(error.code, error.line);
+    el.planError.textContent = scheduleMessage(error.code, error.line, t);
     el.planError.hidden = false;
     el.planInput.setAttribute('aria-invalid', 'true');
     return;
@@ -718,7 +633,7 @@ function renderPreview() {
           textContent: timeRange(item, formatClock),
         }),
         Object.assign(document.createElement('span'), { className: 'preview-name', textContent: item.name }),
-        Object.assign(document.createElement('span'), { className: 'preview-length', textContent: item.end > item.start ? duration(item.end - item.start) : '' }),
+        Object.assign(document.createElement('span'), { className: 'preview-length', textContent: item.end > item.start ? formatDuration(item.end - item.start, t) : '' }),
       );
       return li;
     }),
@@ -732,112 +647,8 @@ function renderPreview() {
   el.previewTotal.hidden = false;
 }
 
-function renderEditorRoutine() {
-  const enabled = state.routineEnabled;
-  el.editorRoutineStatus.classList.toggle('is-on', enabled === true);
-  el.editorRoutineLabel.textContent = t(enabled === null ? 'editorRoutineUnknown' : enabled ? 'editorRoutineOn' : 'editorRoutineOff');
-  el.editorRoutineHint.hidden = enabled !== true;
-  el.planInput.setAttribute('aria-describedby', enabled === true ? 'planError editorRoutineHint' : 'planError');
-  el.planInput.disabled = enabled !== false;
-  el.clearButton.disabled = enabled !== false || state.savingPlan;
-  el.startButton.disabled = enabled !== false || state.savingPlan;
-  if (enabled !== false && el.shiftDialog.open) el.shiftDialog.close();
-}
-
-function openEditor() {
-  if (el.editor.open) return;
-  el.planInput.value = state.routineEnabled === true ? state.schedule?.text ?? '' : loadDraft() ?? state.schedule?.text ?? '';
-  const running = anchorForEdit(Date.now()) === state.schedule?.anchor;
-  el.startButton.textContent = t(running ? 'save' : 'start');
-  renderVisibility();
-  renderEditorRoutine();
-  renderPreview();
-  el.editor.showModal();
-  requestAnimationFrame(() => (el.planInput.disabled ? el.routineSettings : el.planInput).focus());
-  loadProfile().catch((error) => showToast(error.message));
-}
-
 function renderAlert() {
   el.alertButton.setAttribute('aria-pressed', String(state.alert));
-}
-
-/** The anchor to count a new plan from: keep a plan that is still running, else today. */
-function anchorForEdit(now) {
-  if (state.schedule && state.items.length && now < state.items.at(-1).end) return state.schedule.anchor;
-  return localMidnight(new Date(now));
-}
-
-function requestStart(text) {
-  if (state.routineEnabled !== false || state.savingPlan) return;
-  let parsed;
-  try {
-    parsed = parseSchedule(text);
-    if (!parsed.length) throw new ScheduleError('empty');
-  } catch (error) {
-    if (error instanceof ScheduleError) return showError(scheduleMessage(error.code, error.line));
-    throw error;
-  }
-
-  const now = Date.now();
-  const anchor = anchorForEdit(now);
-  const running = state.schedule && anchor === state.schedule.anchor && state.items.length && now < state.items.at(-1).end;
-  const currentMinute = Math.floor((now - anchor) / MINUTE);
-  // Starting a fresh day late: offer to slide everything to now.
-  if (!running && parsed[0].start < currentMinute) {
-    const offset = currentMinute - parsed[0].start;
-    const lastEnd = parsed.at(-1).end + offset;
-    state.pendingStart = { parsed, anchor, offset };
-    const strong = (text) => Object.assign(document.createElement('strong'), { textContent: text });
-    el.shiftBody.replaceChildren(
-      ...fill('shiftBody', {
-        from: strong(formatClock(parsed[0].start)),
-        to: strong(formatClock(currentMinute)),
-        end: strong(`${formatClock(lastEnd)}${lastEnd >= 24 * 60 ? ` ${t('nextDay')}` : ''}`),
-      }),
-    );
-    el.editor.close();
-    el.shiftDialog.showModal();
-    return;
-  }
-  commit(parsed, anchor);
-}
-
-async function commit(parsed, anchor) {
-  if (state.routineEnabled !== false || state.savingPlan) return;
-  const text = serializeSchedule(parsed);
-  state.savingPlan = true;
-  renderEditorRoutine();
-  try {
-    applyProfile(await request('PUT', '/api/schedule', { text, anchor }));
-    clearDraft();
-    clearError();
-    if (el.editor.open) el.editor.close();
-    showToast(t('saved'));
-    if (state.view === 'everyone') loadBoard();
-  } catch (error) {
-    showError(error.message);
-  } finally {
-    state.savingPlan = false;
-    renderEditorRoutine();
-  }
-}
-
-async function clearPlan() {
-  if (state.routineEnabled !== false || state.savingPlan) return;
-  state.savingPlan = true;
-  renderEditorRoutine();
-  try {
-    applyProfile(await request('DELETE', '/api/schedule'));
-    clearDraft();
-    el.planInput.value = '';
-    el.editor.close();
-    showToast(t('cleared'));
-  } catch (error) {
-    showToast(error.message);
-  } finally {
-    state.savingPlan = false;
-    renderEditorRoutine();
-  }
 }
 
 async function setVisibility(visibility) {
@@ -867,7 +678,7 @@ function unlockAudio() {
 }
 
 function chime() {
-  if (!audio || audio.state !== 'running') return;
+  if (audio?.state !== 'running') return;
   const startAt = audio.currentTime + 0.02;
   [
     [0, 880],

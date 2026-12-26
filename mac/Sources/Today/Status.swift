@@ -29,7 +29,7 @@ struct Status {
             let item = items[i]
             self.item = nil
             title = day == .waiting(i) ? L10n.tr("Not started yet") : L10n.tr("On a break")
-            left = "\(L10n.tr("in")) \(Format.left(item.start.timeIntervalSince(now)))"
+            left = String(format: L10n.tr("in %@"), Format.left(item.start.timeIntervalSince(now)))
             countdown = Format.countdown(item.start.timeIntervalSince(now))
             remaining = nil
             next = item

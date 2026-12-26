@@ -46,6 +46,45 @@ import Foundation
         precondition(KeepoutPoll.interval(now: t, active: false, urgent: false, locks: [t + 120]) == 15)
         precondition(KeepoutPoll.interval(now: t, active: false, urgent: false, locks: [t - 300]) == 15)
         precondition(KeepoutPoll.interval(now: t, active: false, urgent: false, locks: [t - 301]) == 60)
-        print("Keepout compatibility and cache round-trip checks passed")
+
+        // Memberwise Keepout initializer round-trips identically through Codable.
+        let direct = Keepout(
+            key: "wake",
+            name: "wake up",
+            kind: "fixed",
+            since: Date(timeIntervalSince1970: 1),
+            until: Date(timeIntervalSince1970: 61),
+            needs: ["wake"],
+            have: [],
+            canStart: false,
+            canDone: true,
+            doneAfter: Date(timeIntervalSince1970: 1),
+            snoozedUntil: nil
+        )
+        let roundTripped = try JSONDecoder().decode(Keepout.self, from: JSONEncoder().encode(direct))
+        precondition(roundTripped == direct)
+
+        // L10n script/region resolution, format interpolation, and key parity across locales.
+        for code in ["zh-Hans", "zh-Hans-CN", "zh-Hans-US", "zh-CN", "zh-SG", "zh"] {
+            precondition(L10n.localeKey(for: code) == "zh-Hans", "expected zh-Hans for \(code)")
+            precondition(L10n.tr("Keepout now", preferredLanguages: [code]) == "当前锁定")
+        }
+        for code in ["zh-Hant", "zh-Hant-TW", "zh-Hant-HK", "zh-TW", "zh-HK", "zh-MO"] {
+            precondition(L10n.localeKey(for: code) == "zh-Hant", "expected zh-Hant for \(code)")
+            precondition(L10n.tr("Keepout now", preferredLanguages: [code]) == "目前鎖定")
+        }
+        precondition(L10n.tr("Keepout now", preferredLanguages: ["en-US", "ko-KR"]) == "Keepout now")
+        precondition(String(format: L10n.tr("in %@", preferredLanguages: ["zh-Hans-CN"]), "12 min") == "12 min 后")
+        precondition(String(format: L10n.tr("in %@", preferredLanguages: ["zh-Hant-TW"]), "12 min") == "12 min 後")
+        precondition(String(format: L10n.tr("in %@", preferredLanguages: ["ko-KR"]), "12 min") == "12 min 뒤에")
+        precondition(String(format: L10n.tr("in %@", preferredLanguages: ["en-US"]), "12 min") == "in 12 min")
+        let koKeys = Set(L10n.locales["ko"]!.keys)
+        for (locale, table) in L10n.locales {
+            precondition(Set(table.keys) == koKeys, "locale \(locale) key mismatch")
+            let formatted = String(format: table["in %@"]!, "12 min")
+            precondition(!formatted.contains("%@"), "raw %@ leaked for \(locale): \(formatted)")
+        }
+
+        print("Keepout compatibility, cache round-trip, and L10n checks passed")
     }
 }
