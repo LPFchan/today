@@ -16,6 +16,32 @@ struct Keepout: Decodable, Equatable {
 
     var remainingNeeds: [String] { needs.filter { $0 == "done" || !have.contains($0) } }
 
+    init(
+        key: String,
+        name: String,
+        kind: String,
+        since: Date,
+        until: Date? = nil,
+        needs: [String],
+        have: [String] = [],
+        canStart: Bool = false,
+        canDone: Bool = false,
+        doneAfter: Date,
+        snoozedUntil: Date? = nil
+    ) {
+        self.key = key
+        self.name = name
+        self.kind = kind
+        self.since = since
+        self.until = until
+        self.needs = needs
+        self.have = have
+        self.canStart = canStart
+        self.canDone = canDone
+        self.doneAfter = doneAfter
+        self.snoozedUntil = snoozedUntil
+    }
+
     private enum CodingKeys: String, CodingKey {
         case key, name, kind, since, until, needs, have, canStart, canDone, doneAfter, snoozedUntil
     }

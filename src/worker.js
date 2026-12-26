@@ -18,6 +18,7 @@
 // Static files in public/ are served before this code runs; see wrangler.jsonc.
 
 import { identityFrom } from '@lpfchan/gateway-identity';
+import { z } from 'zod';
 import { ScheduleError, absoluteItems, parseSchedule, serializeSchedule } from '../public/schedule.js';
 import {
   DEFAULT_PLACE, DEFAULT_ROUTINE, RoutineError, itemPhase, keepoutState, remainingNeeds,
@@ -34,6 +35,87 @@ const WATCH_NAME_BYTES = 60;
 // newest Mac download is read from the Sparkle feed, which lists newest first.
 const MAC_FEED = 'https://raw.githubusercontent.com/LPFchan/today/mac-appcast/appcast.xml';
 const MAC_RELEASES = 'https://github.com/LPFchan/today/releases/';
+
+/* ---------- request schemas ---------- */
+
+/** @param {string} day */
+function isCalendarDay(day) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+  const epoch = Date.parse(`${day}T00:00:00Z`);
+  return Number.isFinite(epoch) && new Date(epoch).toISOString().slice(0, 10) === day;
+}
+
+const daySchema = z.string().refine(isCalendarDay);
+const proofKindSchema = z.enum(['wake', 'photo', 'away']);
+const noteSchema = z.string().refine((value) => [...value].length <= 200);
+const reasonSchema = z.string().refine((value) => value.trim().length > 0 && [...value].length <= 200);
+const uuidSchema = z.string().regex(
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+);
+
+const scheduleBodySchema = z.object({
+  text: z.string(),
+  anchor: z.int(),
+});
+
+const visibilityBodySchema = z.object({
+  visibility: z.enum(['public', 'private']),
+});
+
+const affordanceBodySchema = z.discriminatedUnion('action', [
+  z.strictObject({
+    action: z.literal('bypass'),
+    day: daySchema,
+    key: z.string().min(1).max(100),
+    reason: reasonSchema,
+    requestId: uuidSchema,
+  }),
+  z.strictObject({
+    action: z.enum(['skip_day', 'off']),
+    day: daySchema,
+    reason: reasonSchema,
+    requestId: uuidSchema,
+  }),
+]);
+
+const awayBodySchema = z.object({
+  day: daySchema,
+  away: z.boolean(),
+  reason: noteSchema.nullish().transform((value) => value ?? ''),
+});
+
+const routineBodySchema = z.object({
+  text: z.string().optional(),
+  enabled: z.boolean().optional(),
+}).refine((body) => body.text !== undefined || body.enabled !== undefined);
+
+const routineStatusBodySchema = z.object({
+  day: z.string(),
+  key: z.string(),
+});
+
+const snoozeBodySchema = z.object({
+  minutes: z.union([z.literal(5), z.literal(30), z.literal(60)]),
+});
+
+const proofBodySchema = z.object({
+  proof: proofKindSchema,
+  note: noteSchema.optional(),
+  day: z.string().optional(),
+  key: z.string().optional(),
+}).refine((body) => (body.day === undefined) === (body.key === undefined));
+
+/**
+ * @template {z.ZodType} T
+ * @param {Request} request
+ * @param {T} schema
+ * @returns {Promise<z.infer<T> | null>}
+ */
+async function parseBody(request, schema) {
+  const raw = await request.json().catch(() => null);
+  const parsed = schema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
 
 export default {
   async fetch(request, env) {
@@ -54,7 +136,7 @@ export default {
 };
 
 async function macDownload() {
-  const feed = await fetch(MAC_FEED, { cf: { cacheTtl: 300 } });
+  const feed = await fetch(MAC_FEED, /** @type {RequestInit} */ ({ cf: { cacheTtl: 300 } }));
   const latest = feed.ok ? /<enclosure url="([^"]+)"/.exec(await feed.text())?.[1] : null;
   const to = latest?.startsWith(`${MAC_RELEASES}download/`) ? latest : MAC_RELEASES;
   return Response.redirect(to, 302);
@@ -114,9 +196,11 @@ async function api(request, env, url) {
       }
       const result = { now, day: routine.today?.day ?? null, keepout: routine.today?.keepout ?? null };
       // Proof collectors need an open window before it becomes a lock.
-      const proof = url.searchParams.get('proof');
-      if (proof !== null) {
-        if (!['wake', 'photo', 'away'].includes(proof)) return json(400, { error: 'bad_request' });
+      const proofParam = url.searchParams.get('proof');
+      if (proofParam !== null) {
+        const parsedProof = proofKindSchema.safeParse(proofParam);
+        if (!parsedProof.success) return json(400, { error: 'bad_request' });
+        const proof = parsedProof.data;
         const item = proofItem(routine, proof, now);
         result.item = item && !Object.hasOwn(progress(routine.day, item, routine.statuses[item.key], now).proofs, proof)
           ? { key: item.key, start: item.start, end: item.end, from: proofsFrom(item),
@@ -183,10 +267,8 @@ async function profile(env, me) {
 }
 
 async function saveSchedule(request, env, me) {
-  const body = await request.json().catch(() => null);
-  if (!body || typeof body.text !== 'string' || !Number.isSafeInteger(body.anchor)) {
-    return json(400, { error: 'bad_request' });
-  }
+  const body = await parseBody(request, scheduleBodySchema);
+  if (!body) return json(400, { error: 'bad_request' });
   // The anchor is the client's local midnight. It has to be near now: a day
   // either side covers every timezone and a schedule started just after midnight.
   if (Math.abs(body.anchor - Date.now()) > 2 * DAY_MS) {
@@ -206,10 +288,8 @@ async function saveSchedule(request, env, me) {
 }
 
 async function saveVisibility(request, env, me) {
-  const body = await request.json().catch(() => null);
-  if (body?.visibility !== 'public' && body?.visibility !== 'private') {
-    return json(400, { error: 'bad_request' });
-  }
+  const body = await parseBody(request, visibilityBodySchema);
+  if (!body) return json(400, { error: 'bad_request' });
   await upsertPerson(env, me, { visibility: body.visibility });
   return json(200, await profile(env, me));
 }
@@ -358,12 +438,6 @@ async function observeRoutine(env, sub, row, day, now, away) {
   await trimRoutineHistory(env, sub, now);
 }
 
-function validDay(day) {
-  if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
-  const epoch = Date.parse(`${day}T00:00:00Z`);
-  return Number.isFinite(epoch) && new Date(epoch).toISOString().slice(0, 10) === day;
-}
-
 function affordanceReceipt(row) {
   return { requestId: row.request_id, action: row.action, day: row.day,
     key: row.key, reason: row.reason, at: row.at, instance: row.instance };
@@ -381,16 +455,8 @@ function affordanceReceipt(row) {
  * identifies Hermes; the worker does not inspect stripped credentials.
  */
 async function routineAffordance(request, env, me) {
-  const body = await request.json().catch(() => null);
-  if (!body || Array.isArray(body) || !['bypass', 'skip_day', 'off'].includes(body.action) || !validDay(body.day)
-      || typeof body.reason !== 'string' || !body.reason.trim() || [...body.reason].length > 200
-      || typeof body.requestId !== 'string'
-      || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(body.requestId)
-      || (body.action === 'bypass' && (typeof body.key !== 'string' || !body.key || body.key.length > 100))
-      || (body.action !== 'bypass' && Object.hasOwn(body, 'key'))
-      || Object.keys(body).some((key) => !['action', 'day', 'key', 'reason', 'requestId'].includes(key))) {
-    return json(400, { error: 'bad_request' });
-  }
+  const body = await parseBody(request, affordanceBodySchema);
+  if (!body) return json(400, { error: 'bad_request' });
   const requestId = body.requestId.toLowerCase();
   const key = body.action === 'bypass' ? body.key : null;
   const payload = JSON.stringify({ action: body.action, day: body.day, key, reason: body.reason });
@@ -468,8 +534,9 @@ async function routineAffordance(request, env, me) {
  * associated receipts remain until their snapshots expire. No backfilling.
  */
 async function routineReport(env, me, url) {
-  const date = url.searchParams.get('day');
-  if (!validDay(date)) return json(400, { error: 'bad_request' });
+  const parsedDay = daySchema.safeParse(url.searchParams.get('day'));
+  if (!parsedDay.success) return json(400, { error: 'bad_request' });
+  const date = parsedDay.data;
   const now = Date.now();
   const current = await currentRoutine(env, me, now);
   await trimRoutineHistory(env, me.sub, now);
@@ -531,12 +598,8 @@ async function routineProfile(env, me) {
 }
 
 async function saveAway(request, env, me) {
-  const body = await request.json().catch(() => null);
-  const epoch = typeof body?.day === 'string' ? Date.parse(`${body.day}T00:00:00Z`) : NaN;
-  if (!body || !/^\d{4}-\d{2}-\d{2}$/.test(body.day) || !Number.isFinite(epoch)
-      || new Date(epoch).toISOString().slice(0, 10) !== body.day
-      || typeof body.away !== 'boolean' || (body.reason ?? '') !== String(body.reason ?? '')
-      || [...(body.reason ?? '')].length > 200) return json(400, { error: 'bad_request' });
+  const body = await parseBody(request, awayBodySchema);
+  if (!body) return json(400, { error: 'bad_request' });
   const routine = await currentRoutine(env, me);
   const day = currentRoutineDay(routine);
   if (body.away && body.day <= day) return json(409, { error: 'too_late' });
@@ -544,7 +607,7 @@ async function saveAway(request, env, me) {
     await env.DB.prepare(
       'INSERT INTO routine_away (sub, day, reason, created_at) VALUES (?1, ?2, ?3, ?4) ' +
         'ON CONFLICT (sub, day) DO UPDATE SET reason = ?3',
-    ).bind(me.sub, body.day, body.reason ?? '', Date.now()).run();
+    ).bind(me.sub, body.day, body.reason, Date.now()).run();
   } else {
     await env.DB.prepare('DELETE FROM routine_away WHERE sub = ?1 AND day = ?2')
       .bind(me.sub, body.day).run();
@@ -553,13 +616,8 @@ async function saveAway(request, env, me) {
 }
 
 async function saveRoutine(request, env, me) {
-  const body = await request.json().catch(() => null);
-  if (!body || Array.isArray(body) || typeof body !== 'object'
-      || (!Object.hasOwn(body, 'text') && !Object.hasOwn(body, 'enabled'))
-      || (Object.hasOwn(body, 'text') && typeof body.text !== 'string')
-      || (Object.hasOwn(body, 'enabled') && typeof body.enabled !== 'boolean')) {
-    return json(400, { error: 'bad_request' });
-  }
+  const body = await parseBody(request, routineBodySchema);
+  if (!body) return json(400, { error: 'bad_request' });
   const now = Date.now();
   const current = await currentRoutine(env, me, now);
   const text = body.text ?? current.row?.pending_text ?? current.row?.text ?? DEFAULT_ROUTINE;
@@ -568,7 +626,7 @@ async function saveRoutine(request, env, me) {
     return json(409, { error: 'ask_hermes' });
   }
   let revisedDay;
-  if (Object.hasOwn(body, 'text')) {
+  if (body.text !== undefined) {
     const place = current.row ?? DEFAULT_PLACE;
     try {
       const items = parseRoutine(text, place);
@@ -579,7 +637,7 @@ async function saveRoutine(request, env, me) {
     }
   }
   if (current.row?.enabled) {
-    if (Object.hasOwn(body, 'text')) {
+    if (body.text !== undefined) {
       const day = current.day?.day ?? zonedDate(now, current.row.tz);
       const laterDay = day > revisedDay ? day : revisedDay;
       const pendingFrom = new Date(Date.parse(`${laterDay}T00:00:00Z`) + DAY_MS).toISOString().slice(0, 10);
@@ -604,10 +662,8 @@ async function saveRoutine(request, env, me) {
 }
 
 async function routineStatus(request, env, me, action) {
-  const body = await request.json().catch(() => null);
-  if (!body || typeof body.day !== 'string' || typeof body.key !== 'string') {
-    return json(400, { error: 'bad_request' });
-  }
+  const body = await parseBody(request, routineStatusBodySchema);
+  if (!body) return json(400, { error: 'bad_request' });
   const now = Date.now();
   const routine = await currentRoutine(env, me, now);
   const unavailable = action === 'start' ? 'not_open' : 'not_due';
@@ -670,12 +726,12 @@ function routineWriteGuard(instance, text) {
 
 /** Silence a ringing wake alarm; the lock stays until the wake proof. */
 async function routineSnooze(request, env, me) {
-  const body = await request.json().catch(() => null);
-  if (!body || ![5, 30, 60].includes(body.minutes)) return json(400, { error: 'bad_request' });
+  const body = await parseBody(request, snoozeBodySchema);
+  if (!body) return json(400, { error: 'bad_request' });
   const now = Date.now();
   const routine = await currentRoutine(env, me, now);
   const lock = routine.today?.keepout;
-  if (!lock || !lock.needs.includes('wake') || lock.have.includes('wake')) return json(409, { error: 'not_needed' });
+  if (!lock?.needs.includes('wake') || lock.have.includes('wake')) return json(409, { error: 'not_needed' });
   const written = await env.DB.prepare(
     'INSERT INTO routine_status (sub, day, key, snoozed_until) SELECT ?1, ?2, ?3, ?4 ' +
       routineWriteGuard(5, 6) + ' ' +
@@ -705,13 +761,9 @@ function nextWindow(routine, proof, now) {
 
 /** Record a caller-verified proof. */
 async function routineProof(request, env, me) {
-  const body = await request.json().catch(() => null);
-  const explicit = body && (Object.hasOwn(body, 'day') || Object.hasOwn(body, 'key'));
-  if (!body || !['wake', 'photo', 'away'].includes(body.proof)
-      || (Object.hasOwn(body, 'note') && (typeof body.note !== 'string' || [...body.note].length > 200))
-      || (explicit && (typeof body.day !== 'string' || typeof body.key !== 'string'))) {
-    return json(400, { error: 'bad_request' });
-  }
+  const body = await parseBody(request, proofBodySchema);
+  if (!body) return json(400, { error: 'bad_request' });
+  const explicit = body.day !== undefined;
   const now = Date.now();
   const routine = await currentRoutine(env, me, now);
   if (!routine.day || !routine.statuses || (explicit && body.day !== routine.day.day)) {

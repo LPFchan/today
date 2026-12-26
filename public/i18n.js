@@ -408,8 +408,8 @@ export function unlockSentence(needs) {
 /** Fill every [data-t], [data-t-label] and [data-t-placeholder] in the page. */
 export function translatePage(root = document) {
   document.documentElement.lang = lang;
-  root.querySelectorAll('[data-t]').forEach((el) => (el.textContent = t(el.dataset.t)));
-  root.querySelectorAll('[data-t-label]').forEach((el) => el.setAttribute('aria-label', t(el.dataset.tLabel)));
-  root.querySelectorAll('[data-t-title]').forEach((el) => (el.title = t(el.dataset.tTitle)));
-  root.querySelectorAll('[data-t-placeholder]').forEach((el) => (el.placeholder = t(el.dataset.tPlaceholder)));
+  root.querySelectorAll('[data-t]').forEach((el) => { el.textContent = t(el.dataset.t); });
+  root.querySelectorAll('[data-t-label]').forEach((el) => { el.setAttribute('aria-label', t(el.dataset.tLabel)); });
+  root.querySelectorAll('[data-t-title]').forEach((el) => { el.title = t(el.dataset.tTitle); });
+  root.querySelectorAll('[data-t-placeholder]').forEach((el) => { el.placeholder = t(el.dataset.tPlaceholder); });
 }

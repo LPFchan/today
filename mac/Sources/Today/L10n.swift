@@ -5,10 +5,26 @@ import Foundation
 /// is missing; SwiftUI's own localization tables stay as a second fallback
 /// under `.lproj` directories if any are ever added.
 enum L10n {
-    static func tr(_ key: String) -> String {
-        for code in Locale.preferredLanguages.prefix(3) {
-            let base = Locale(identifier: code).language.languageCode?.identifier ?? code
-            if let table = locales[base], let string = table[key] { return string }
+    static func localeKey(for identifier: String) -> String {
+        let locale = Locale(identifier: identifier)
+        let language = locale.language.languageCode?.identifier ?? identifier
+        if language == "zh" {
+            if let script = locale.language.script?.identifier {
+                return script == "Hant" ? "zh-Hant" : "zh-Hans"
+            }
+            switch locale.region?.identifier {
+            case "TW", "HK", "MO": return "zh-Hant"
+            default: return "zh-Hans"
+            }
+        }
+        return language
+    }
+
+    static func tr(_ key: String, preferredLanguages: [String] = Locale.preferredLanguages) -> String {
+        for code in preferredLanguages.prefix(3) {
+            let id = localeKey(for: code)
+            if id == "en" { return key }
+            if let table = locales[id], let string = table[key] { return string }
         }
         return key
     }
@@ -49,7 +65,7 @@ enum L10n {
         "Updating…": "업데이트 중…",
         "Updated just now": "방금 업데이트됨",
         "Updated %lld min ago": "%lld분 전 업데이트됨",
-        "in": "뒤에",
+        "in %@": "%@ 뒤에",
         "left": "남음",
         "Next": "다음",
         "%lld of %lld done": "%lld/%lld 완료",
@@ -96,6 +112,13 @@ enum L10n {
 
     private static let ja: [String: String] = [
         "Keepout from %@": "%@からキープアウト",
+        "Not yet": "まだです",
+        "Keepout now": "キープアウト中",
+        "Unlocks at %@": "%@に解除",
+        "Next · %@ %@": "次 · %1$@ %2$@",
+        "Refreshing…": "更新中…",
+        "Allow Today in Login Items.": "ログイン項目でTodayを許可してください。",
+        "Open Settings": "設定を開く",
         "Today": "Today",
         "Loading…": "読み込み中…",
         "Until %@": "%@まで",
@@ -108,7 +131,7 @@ enum L10n {
         "Updating…": "更新中…",
         "Updated just now": "たった今更新",
         "Updated %lld min ago": "%lld分前に更新",
-        "in": "あと",
+        "in %@": "あと %@",
         "left": "残り",
         "Next": "次",
         "%lld of %lld done": "%lld/%lld 完了",
@@ -155,6 +178,13 @@ enum L10n {
 
     private static let zhHans: [String: String] = [
         "Keepout from %@": "%@ 起锁定",
+        "Not yet": "还不行",
+        "Keepout now": "当前锁定",
+        "Unlocks at %@": "%@ 解锁",
+        "Next · %@ %@": "下一个 · %1$@ %2$@",
+        "Refreshing…": "刷新中…",
+        "Allow Today in Login Items.": "请在“登录项”中允许 Today。",
+        "Open Settings": "打开设置",
         "Today": "Today",
         "Loading…": "加载中…",
         "Until %@": "直到 %@",
@@ -167,7 +197,7 @@ enum L10n {
         "Updating…": "更新中…",
         "Updated just now": "刚刚更新",
         "Updated %lld min ago": "%lld 分钟前更新",
-        "in": "%@ 后",
+        "in %@": "%@ 后",
         "left": "剩余",
         "Next": "下一个",
         "%lld of %lld done": "已完成 %lld/%lld",
@@ -214,6 +244,13 @@ enum L10n {
 
     private static let zhHant: [String: String] = [
         "Keepout from %@": "%@ 起鎖定",
+        "Not yet": "還不行",
+        "Keepout now": "目前鎖定",
+        "Unlocks at %@": "%@ 解鎖",
+        "Next · %@ %@": "下一個 · %1$@ %2$@",
+        "Refreshing…": "重新整理中…",
+        "Allow Today in Login Items.": "請在「登入項目」中允許 Today。",
+        "Open Settings": "開啟設定",
         "Today": "Today",
         "Loading…": "載入中…",
         "Until %@": "直到 %@",
@@ -226,7 +263,7 @@ enum L10n {
         "Updating…": "更新中…",
         "Updated just now": "剛剛更新",
         "Updated %lld min ago": "%lld 分鐘前更新",
-        "in": "%@ 後",
+        "in %@": "%@ 後",
         "left": "剩餘",
         "Next": "下一個",
         "%lld of %lld done": "已完成 %lld/%lld",
@@ -273,6 +310,13 @@ enum L10n {
 
     private static let es: [String: String] = [
         "Keepout from %@": "Bloqueo desde las %@",
+        "Not yet": "Todavía no",
+        "Keepout now": "Bloqueo activo",
+        "Unlocks at %@": "Se desbloquea a las %@",
+        "Next · %@ %@": "Siguiente · %1$@ %2$@",
+        "Refreshing…": "Actualizando…",
+        "Allow Today in Login Items.": "Permite Today en Ítems de inicio.",
+        "Open Settings": "Abrir Ajustes",
         "Today": "Today",
         "Loading…": "Cargando…",
         "Until %@": "Hasta %@",
@@ -285,7 +329,7 @@ enum L10n {
         "Updating…": "Actualizando…",
         "Updated just now": "Actualizado ahora mismo",
         "Updated %lld min ago": "Actualizado hace %lld min",
-        "in": "en",
+        "in %@": "en %@",
         "left": "restante",
         "Next": "Siguiente",
         "%lld of %lld done": "%lld de %lld hechos",
@@ -332,6 +376,13 @@ enum L10n {
 
     private static let fr: [String: String] = [
         "Keepout from %@": "Verrouillage à partir de %@",
+        "Not yet": "Pas encore",
+        "Keepout now": "Verrouillage actif",
+        "Unlocks at %@": "Déverrouillage à %@",
+        "Next · %@ %@": "Suivant · %1$@ %2$@",
+        "Refreshing…": "Actualisation…",
+        "Allow Today in Login Items.": "Autorisez Today dans Ouverture.",
+        "Open Settings": "Ouvrir Réglages",
         "Today": "Today",
         "Loading…": "Chargement…",
         "Until %@": "Jusqu’à %@",
@@ -344,7 +395,7 @@ enum L10n {
         "Updating…": "Mise à jour…",
         "Updated just now": "Mis à jour à l’instant",
         "Updated %lld min ago": "Mis à jour il y a %lld min",
-        "in": "dans",
+        "in %@": "dans %@",
         "left": "restant",
         "Next": "Suivant",
         "%lld of %lld done": "%lld sur %lld terminés",
@@ -391,6 +442,13 @@ enum L10n {
 
     private static let de: [String: String] = [
         "Keepout from %@": "Sperre ab %@",
+        "Not yet": "Noch nicht",
+        "Keepout now": "Jetzt gesperrt",
+        "Unlocks at %@": "Entsperrt um %@",
+        "Next · %@ %@": "Als Nächstes · %1$@ %2$@",
+        "Refreshing…": "Wird aktualisiert…",
+        "Allow Today in Login Items.": "Erlaube Today in den Anmeldeobjekten.",
+        "Open Settings": "Einstellungen öffnen",
         "Today": "Today",
         "Loading…": "Wird geladen…",
         "Until %@": "Bis %@",
@@ -403,7 +461,7 @@ enum L10n {
         "Updating…": "Wird aktualisiert…",
         "Updated just now": "Gerade aktualisiert",
         "Updated %lld min ago": "Vor %lld Min. aktualisiert",
-        "in": "in",
+        "in %@": "in %@",
         "left": "übrig",
         "Next": "Als Nächstes",
         "%lld of %lld done": "%lld von %lld erledigt",
@@ -450,6 +508,13 @@ enum L10n {
 
     private static let pt: [String: String] = [
         "Keepout from %@": "Bloqueio a partir das %@",
+        "Not yet": "Ainda não",
+        "Keepout now": "Bloqueio ativo",
+        "Unlocks at %@": "Desbloqueia às %@",
+        "Next · %@ %@": "Próximo · %1$@ %2$@",
+        "Refreshing…": "Atualizando…",
+        "Allow Today in Login Items.": "Permita o Today nos Itens de Início.",
+        "Open Settings": "Abrir Ajustes",
         "Today": "Today",
         "Loading…": "Carregando…",
         "Until %@": "Até %@",
@@ -462,7 +527,7 @@ enum L10n {
         "Updating…": "Atualizando…",
         "Updated just now": "Atualizado agora mesmo",
         "Updated %lld min ago": "Atualizado há %lld min",
-        "in": "em",
+        "in %@": "em %@",
         "left": "restante",
         "Next": "Próximo",
         "%lld of %lld done": "%lld de %lld concluídos",
@@ -509,6 +574,13 @@ enum L10n {
 
     private static let it: [String: String] = [
         "Keepout from %@": "Blocco dalle %@",
+        "Not yet": "Non ancora",
+        "Keepout now": "Blocco attivo",
+        "Unlocks at %@": "Si sblocca alle %@",
+        "Next · %@ %@": "Prossimo · %1$@ %2$@",
+        "Refreshing…": "Aggiornamento…",
+        "Allow Today in Login Items.": "Consenti Today negli Elementi di login.",
+        "Open Settings": "Apri Impostazioni",
         "Today": "Today",
         "Loading…": "Caricamento…",
         "Until %@": "Fino alle %@",
@@ -521,7 +593,7 @@ enum L10n {
         "Updating…": "Aggiornamento…",
         "Updated just now": "Aggiornato adesso",
         "Updated %lld min ago": "Aggiornato %lld min fa",
-        "in": "tra",
+        "in %@": "tra %@",
         "left": "rimasti",
         "Next": "Prossimo",
         "%lld of %lld done": "%lld di %lld completati",
@@ -568,6 +640,13 @@ enum L10n {
 
     private static let nl: [String: String] = [
         "Keepout from %@": "Vergrendeling vanaf %@",
+        "Not yet": "Nog niet",
+        "Keepout now": "Nu vergrendeld",
+        "Unlocks at %@": "Ontgrendelt om %@",
+        "Next · %@ %@": "Volgende · %1$@ %2$@",
+        "Refreshing…": "Vernieuwen…",
+        "Allow Today in Login Items.": "Sta Today toe in Inlogonderdelen.",
+        "Open Settings": "Open Instellingen",
         "Today": "Today",
         "Loading…": "Laden…",
         "Until %@": "Tot %@",
@@ -580,7 +659,7 @@ enum L10n {
         "Updating…": "Bijwerken…",
         "Updated just now": "Zojuist bijgewerkt",
         "Updated %lld min ago": "%lld min geleden bijgewerkt",
-        "in": "over",
+        "in %@": "over %@",
         "left": "resterend",
         "Next": "Volgende",
         "%lld of %lld done": "%lld van %lld klaar",
@@ -627,6 +706,13 @@ enum L10n {
 
     private static let sv: [String: String] = [
         "Keepout from %@": "Spärr från %@",
+        "Not yet": "Inte än",
+        "Keepout now": "Spärr aktiv",
+        "Unlocks at %@": "Låses upp %@",
+        "Next · %@ %@": "Nästa · %1$@ %2$@",
+        "Refreshing…": "Uppdaterar…",
+        "Allow Today in Login Items.": "Tillåt Today i Inloggningsobjekt.",
+        "Open Settings": "Öppna Inställningar",
         "Today": "Today",
         "Loading…": "Laddar…",
         "Until %@": "Till %@",
@@ -639,7 +725,7 @@ enum L10n {
         "Updating…": "Uppdaterar…",
         "Updated just now": "Uppdaterad precis",
         "Updated %lld min ago": "Uppdaterad för %lld min sedan",
-        "in": "om",
+        "in %@": "om %@",
         "left": "kvar",
         "Next": "Nästa",
         "%lld of %lld done": "%lld av %lld klara",

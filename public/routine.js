@@ -31,11 +31,27 @@ export const proofsFrom = (item) => (item.kind === 'window' ? item.start - EARLY
 const DAY = 1440;
 const TIME = '(?:\\d{1,2}:\\d{2}|sunset(?:[+-]\\d+(?:h(?:\\d+m)?|m))?)';
 const WHEN = new RegExp(`^(${TIME})(?:(\\.\\.|-)(${TIME}))?$`);
-const linesByItem = new WeakMap();
 const formatters = new Map();
 const midnightCache = new Map();
 const offsetCache = new Map();
 const sunsetCache = new Map();
+
+/**
+ * @typedef {{ tz: string, lat: number, lon: number }} Place
+ * @typedef {{ base: 'clock' | 'sunset', minutes: number }} RoutineTime
+ * @typedef {{
+ *   key: string,
+ *   name: string,
+ *   kind: 'fixed' | 'window',
+ *   start: RoutineTime,
+ *   end: RoutineTime | null,
+ *   keepout: boolean,
+ *   until: string[],
+ *   awayMinutes: number | null,
+ *   minMinutes: number,
+ *   line?: number,
+ * }} ParsedRoutineItem
+ */
 
 /** A routine parse or placement failure with a 1-based source line. */
 export class RoutineError extends Error {
@@ -157,6 +173,11 @@ function duration(text, line, code, allowZero = false) {
   return minutes;
 }
 
+/**
+ * @param {string} token
+ * @param {number} line
+ * @returns {RoutineTime}
+ */
 function time(token, line) {
   if (token.startsWith('sunset')) {
     if (token === 'sunset') return { base: 'sunset', minutes: 0 };
@@ -169,7 +190,13 @@ function time(token, line) {
   return { base: 'clock', minutes: hours * 60 + minutes };
 }
 
-/** Validate every date of 2026; validate:false rereads previously validated text. */
+/**
+ * Validate every date of 2026; validate:false rereads previously validated text.
+ * @param {string} text
+ * @param {Place} [place]
+ * @param {{ validate?: boolean }} [options]
+ * @returns {ParsedRoutineItem[]}
+ */
 export function parseRoutine(text, place = DEFAULT_PLACE, { validate = true } = {}) {
   const lines = String(text).split(/\r?\n/);
   if (lines.length > MAX_LINES * 2) throw new RoutineError('tooLong');
@@ -223,8 +250,9 @@ export function parseRoutine(text, place = DEFAULT_PLACE, { validate = true } = 
     if (count > 1 && end !== null) throw new RoutineError('duplicate', line);
     keys.set(token, count);
     const key = count === 1 ? token : `${token}#${count}`;
+    /** @type {ParsedRoutineItem} */
     const item = { key, name, kind, start, end, keepout, until, awayMinutes, minMinutes };
-    linesByItem.set(item, line);
+    Object.defineProperty(item, 'line', { value: line });
     items.push(item);
   });
   if (items.length > MAX_LINES) throw new RoutineError('tooLong');
@@ -247,14 +275,19 @@ function resolve(time, date, place, line) {
   }
 }
 
-/** Place local clock times; dates outside the validated year can throw RoutineError. */
+/**
+ * Place local clock times; dates outside the validated year can throw RoutineError.
+ * @param {ParsedRoutineItem[]} items
+ * @param {string} date
+ * @param {Place} [place]
+ */
 export function placeRoutine(items, date, place = DEFAULT_PLACE) {
   if (!items.length) throw new RoutineError('empty');
   const anchor = zonedMidnight(date, place.tz);
   let itemDate = date;
   const placedStarts = [];
   const placed = items.map((item, index) => {
-    const line = linesByItem.get(item) || index + 1;
+    const line = item.line || index + 1;
     let start = resolve(item.start, itemDate, place, line);
     if (index && start < placedStarts[index - 1]) {
       const previous = parts(placedStarts[index - 1], place.tz);
@@ -271,12 +304,12 @@ export function placeRoutine(items, date, place = DEFAULT_PLACE) {
   placed.forEach((item, index) => {
     if (item.end === null) item.end = placed[index + 1]?.start ?? item.start + 60 * MINUTE;
     if (index && item.start < placed[index - 1].end) {
-      throw new RoutineError('overlap', linesByItem.get(items[index]) || index + 1);
+      throw new RoutineError('overlap', items[index].line || index + 1);
     }
   });
-  const ends = resolve(items[0].start, addDate(date, 1), place, linesByItem.get(items[0]) || 1);
+  const ends = resolve(items[0].start, addDate(date, 1), place, items[0].line || 1);
   if (placed.at(-1).end > ends) {
-    throw new RoutineError('overlap', linesByItem.get(items.at(-1)) || items.length);
+    throw new RoutineError('overlap', items.at(-1).line || items.length);
   }
   const day = { day: date, anchor, ends, items: placed };
   verifySchedule(day, items);
@@ -290,7 +323,7 @@ function verifySchedule(day, sourceItems) {
     restored = absoluteItems(parseSchedule(routineSchedule(day).text), day.anchor);
   } catch (error) {
     if (error instanceof ScheduleError) {
-      throw new RoutineError('badTime', linesByItem.get(sourceItems[error.line - 1]) || error.line);
+      throw new RoutineError('badTime', sourceItems[error.line - 1]?.line || error.line);
     }
     throw error;
   }
@@ -298,7 +331,7 @@ function verifySchedule(day, sourceItems) {
     const actual = restored[index];
     if (Math.round(actual.start / MINUTE) !== Math.round(item.start / MINUTE)
         || Math.round(actual.end / MINUTE) !== Math.round(item.end / MINUTE)) {
-      throw new RoutineError('badTime', linesByItem.get(sourceItems[index]) || index + 1);
+      throw new RoutineError('badTime', sourceItems[index].line || index + 1);
     }
   });
 }
@@ -307,8 +340,14 @@ function verifySchedule(day, sourceItems) {
 export function routineDay(items, now, place = DEFAULT_PLACE) {
   let date = zonedDate(now, place.tz);
   let day = placeRoutine(items, date, place);
-  while (now < day.items[0].start) day = placeRoutine(items, date = addDate(date, -1), place);
-  while (now >= day.ends) day = placeRoutine(items, date = addDate(date, 1), place);
+  while (now < day.items[0].start) {
+    date = addDate(date, -1);
+    day = placeRoutine(items, date, place);
+  }
+  while (now >= day.ends) {
+    date = addDate(date, 1);
+    day = placeRoutine(items, date, place);
+  }
   return day;
 }
 

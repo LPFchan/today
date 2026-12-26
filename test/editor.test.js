@@ -1,56 +1,71 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import vm from 'node:vm';
 import * as schedule from '../public/schedule.js';
+import { createEditorController, createInitialState } from '../public/editor.js';
 
-// Exercise the editor's real state/actions without starting the page's timers.
+// Exercise the editor's real state/actions directly via the editor ES module.
 function editor() {
   const elements = new Map();
   const storage = new Map();
   const requests = [];
-  function element(selector) {
-    if (!elements.has(selector)) elements.set(selector, {
-      value: '', open: false, hidden: false, disabled: false,
-      classList: { toggle() {} },
-      setAttribute() {}, removeAttribute() {},
-      showModal() { this.open = true; }, close() { this.open = false; },
-      focus() { this.focused = true; },
-    });
-    return elements.get(selector);
+
+  function element(name) {
+    if (!elements.has(name)) {
+      elements.set(name, {
+        value: '',
+        textContent: '',
+        open: false,
+        hidden: false,
+        disabled: false,
+        focused: false,
+        classList: { toggle() {} },
+        setAttribute() {},
+        removeAttribute() {},
+        replaceChildren() {},
+        showModal() { this.open = true; },
+        close() { this.open = false; },
+        focus() { this.focused = true; },
+      });
+    }
+    return elements.get(name);
   }
-  element('#editorForm').elements = { visibility: [] };
-  const context = vm.createContext({
-    ...schedule,
-    lang: 'en', t: (key) => key,
-    document: { querySelector: element },
-    location: { pathname: '/', reload() {} },
-    localStorage: {
+
+  const el = new Proxy({}, { get: (_, prop) => element(`#${String(prop)}`) });
+  const state = createInitialState({ pathname: '/', alert: true });
+  const responseProfile = profile(false);
+  const controller = createEditorController({
+    state,
+    el,
+    t: (key) => key,
+    storage: {
       getItem: (key) => storage.get(key) ?? null,
       setItem: (key, value) => storage.set(key, value),
       removeItem: (key) => storage.delete(key),
     },
-    Intl, Date, console,
-    requestAnimationFrame: (fn) => fn(),
-  });
-  const source = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
-    .replace(/^import .*;\n/gm, '').split('/* ---------- wiring ---------- */')[0];
-  vm.runInContext(source + `
-    renderAccount = renderVisibility = renderMine = renderPreview = showToast = () => {};
-    loadProfile = async () => {};
-    request = async (method, path, body) => {
+    location: { reload() {} },
+    request: async (method, path, body) => {
       requests.push({ method, path, body });
-      return profile;
-    };
-    globalThis.editor = { state, applyProfile, openEditor, requestStart, commit, clearPlan, renderEditorRoutine };
-  `, Object.assign(context, { requests, profile: profile(false) }));
-  return { ...context.editor, elements, storage, requests, context };
+      return responseProfile;
+    },
+    loadProfile: async () => {},
+    loadBoard: async () => {},
+    renderAccount: () => {},
+    renderVisibility: () => {},
+    renderMine: () => {},
+    renderPreview: () => {},
+    showToast: () => {},
+    scheduleFrame: (fn) => fn(),
+    createStrong: (text) => text,
+  });
+
+  return { state, ...controller, el, elements, storage, requests };
 }
 
 function profile(enabled) {
   return {
     me: { sub: 'owner', name: 'Owner', email: 'owner@example.com' },
-    visibility: 'private', routineEnabled: enabled,
+    visibility: 'private',
+    routineEnabled: enabled,
     schedule: { text: '09:00-10:00 Server plan', anchor: Date.now() },
   };
 }
@@ -108,11 +123,11 @@ test('profile refresh updates the open editor and closes pending manual start wh
   e.applyProfile(profile(false));
   e.storage.set('today.draft.owner', '09:00-10:00 Manual draft');
   e.openEditor();
-  e.elements.get('#shiftDialog').open = true;
+  e.el.shiftDialog.open = true;
   e.applyProfile(profile(true));
   assert.equal(input(e).disabled, true);
   assert.equal(input(e).value, '09:00-10:00 Server plan');
-  assert.equal(e.elements.get('#shiftDialog').open, false);
+  assert.equal(e.el.shiftDialog.open, false);
   e.applyProfile(profile(false));
   assert.equal(input(e).disabled, false);
   assert.equal(input(e).value, '09:00-10:00 Manual draft');
